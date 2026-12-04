@@ -10,6 +10,7 @@ import {
   Music
 } from "lucide-react";
 import { AudioEngine } from "../utils/audioEngine";
+import { INDIAN_LANGUAGES } from "../types";
 
 
 
@@ -39,6 +40,54 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
   const [editableLyricsText, setEditableLyricsText] = useState(
     "[Intro]\n\n[Chorus]\nCompose your catchy song hook here...\n\n[Verse 1]\nWrite your rhythmic verses...\n\n[Chorus]\nRepeat your main chorus hook...\n\n[Outro]"
   );
+
+  const [selectedLanguage, setSelectedLanguage] = useState("hindi");
+  const [songMood, setSongMood] = useState("Romantic & Melodic");
+  const [isGeneratingLyrics, setIsGeneratingLyrics] = useState(false);
+  const [generationError, setGenerationError] = useState("");
+
+  const handleAutoGenerateLyrics = async () => {
+    setIsGeneratingLyrics(true);
+    setGenerationError("");
+    try {
+      const clipNames = clips && clips.length > 0
+        ? clips.map((c) => c.name).filter(Boolean)
+        : [];
+
+      const langObj = INDIAN_LANGUAGES.find((l) => l.code === selectedLanguage);
+      const languageText = langObj ? langObj.name : "English";
+
+      const res = await fetch("/api/lyrics/generate", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          songTitle: songTitle || "Untitled Studio Master",
+          language: languageText,
+          mood: songMood,
+          instruments: clipNames,
+        }),
+      });
+
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || "Server failed to generate lyrics.");
+      }
+
+      if (data.lyrics) {
+        setLyrics(data.lyrics);
+        setEditableLyricsText(data.lyrics);
+      } else {
+        throw new Error("No lyrics returned.");
+      }
+    } catch (err: any) {
+      console.error(err);
+      setGenerationError(err.message || "Something went wrong during lyrics generation.");
+    } finally {
+      setIsGeneratingLyrics(false);
+    }
+  };
 
   // Consolidated Player Playback logic
   const [isPlaying, setIsPlaying] = useState(false);
@@ -171,24 +220,30 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
   };
 
   return (
-    <div id="player-view-container" className="flex-1 flex flex-col p-4 bg-slate-950 gap-4 justify-start pb-24">
+    <div id="player-view-container" className="flex-1 flex flex-col p-4 md:p-6 bg-slate-950 gap-4 overflow-y-auto">
       {/* Back button & title header */}
-      <div className="flex items-center gap-2">
+      <div className="flex items-center justify-between max-w-5xl mx-auto w-full">
         <button
           id="player-back-btn"
           onClick={onBackToEditor}
-          className="p-2 rounded-xl bg-slate-900 border border-slate-800 text-slate-300 hover:text-white flex items-center justify-center transition-colors active:scale-95"
+          className="py-2 px-3 rounded-xl bg-slate-900 border border-slate-800 text-slate-300 hover:text-white flex items-center gap-1.5 transition-colors active:scale-95 text-xs font-semibold"
         >
           <ChevronLeft size={16} />
+          <span>Back to Studio</span>
         </button>
-        <span className="text-xs font-bold uppercase tracking-widest text-slate-500 font-mono">FINALIZING</span>
+        <span className="text-xs font-bold uppercase tracking-widest text-blue-400 font-mono">
+          MASTERING & EXPORT SUITE
+        </span>
       </div>
 
-      {/* Visual Disc Player Card representing the track */}
-      <div id="final-master-disc-card" className="bg-gradient-to-br from-slate-900 to-slate-950 border border-slate-800 rounded-3xl p-5 flex flex-col items-center gap-5 relative overflow-hidden shadow-xl shadow-blue-950/20">
-        <div className="absolute -right-16 -top-16 w-32 h-32 bg-blue-500/10 rounded-full blur-3xl"></div>
-        <div className="absolute -left-16 -bottom-16 w-32 h-32 bg-blue-600/10 rounded-full blur-3xl"></div>
-        <div className="absolute inset-0 bg-slate-950/40 backdrop-blur-[2px] pointer-events-none"></div>
+      <div className="max-w-5xl mx-auto w-full lg:grid lg:grid-cols-2 lg:gap-8 pb-24 lg:pb-8 flex flex-col gap-5 items-start">
+        {/* Left Column: Disc Player & Primary Download */}
+        <div className="w-full flex flex-col gap-4">
+          {/* Visual Disc Player Card representing the track */}
+          <div id="final-master-disc-card" className="bg-gradient-to-br from-slate-900 to-slate-950 border border-slate-800 rounded-3xl p-5 flex flex-col items-center gap-5 relative overflow-hidden shadow-xl shadow-blue-950/20">
+            <div className="absolute -right-16 -top-16 w-32 h-32 bg-blue-500/10 rounded-full blur-3xl"></div>
+            <div className="absolute -left-16 -bottom-16 w-32 h-32 bg-blue-600/10 rounded-full blur-3xl"></div>
+            <div className="absolute inset-0 bg-slate-950/40 backdrop-blur-[2px] pointer-events-none"></div>
 
         {/* Realistic Vinyl disc animation */}
         <div className="relative w-40 h-40 flex items-center justify-center z-10">
@@ -262,8 +317,22 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
         </div>
       </div>
 
+      {/* Desktop-only download button in left column */}
+      <div className="hidden lg:block w-full">
+        <button
+          onClick={handleDownloadStructuredSong}
+          className="w-full py-4 px-6 rounded-2xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold tracking-wider text-sm flex items-center justify-center gap-2.5 shadow-lg shadow-emerald-900/40 hover:shadow-emerald-500/20 active:scale-[0.98] transition-all cursor-pointer"
+        >
+          <Download size={18} />
+          DOWNLOAD LYRIC-EMBEDDED SONG (.WAV)
+        </button>
+      </div>
+    </div>
+
+    {/* Right Column: Track Lyrics Editor & Audio Specs */}
+    <div className="w-full flex flex-col gap-4">
       {/* Structured Song Lyrics Editor Panel */}
-      <div id="lyrics-editor-block" className="bg-slate-900 border border-slate-800 rounded-3xl p-4 flex flex-col gap-4">
+      <div id="lyrics-editor-block" className="bg-slate-900 border border-slate-800 rounded-3xl p-5 flex flex-col gap-4 shadow-xl">
         {/* Title / Info */}
         <div className="flex items-center justify-between border-b border-slate-800 pb-2">
           <div className="flex items-center gap-1.5">
@@ -272,7 +341,7 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
           </div>
           
           <div className="text-[10px] text-blue-400 font-mono flex items-center gap-1 bg-blue-950/50 px-2 py-0.5 rounded-full border border-blue-900/30">
-            Form: Active
+            ID3 USLT: Ready
           </div>
         </div>
 
@@ -295,39 +364,70 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
           )}
 
           {/* Edit toggling bar */}
-          <div className="flex items-center justify-end border-t border-slate-900/60 pt-2.5 gap-2 mt-3 select-none">
+          <div className="flex items-center justify-between border-t border-slate-900/60 pt-2.5 gap-2 mt-3 select-none">
             {isEditingLyrics ? (
               <>
-                <button
-                  id="cancel-lyrics-edit-btn"
-                  onClick={() => {
-                    setEditableLyricsText(lyrics);
-                    setIsEditingLyrics(false);
-                  }}
-                  className="py-1 px-3 rounded-lg border border-slate-800 hover:bg-slate-900 text-slate-400 text-[10px] font-mono transition-colors cursor-pointer"
-                >
-                  CANCEL
-                </button>
-                <button
-                  id="save-lyrics-edit-btn"
-                  onClick={handleSaveEditedLyrics}
-                  className="py-1 px-3 rounded-lg bg-blue-600 hover:bg-blue-500 text-slate-100 text-[10px] font-semibold flex items-center gap-1 transition-colors cursor-pointer"
-                >
-                  <Check size={11} /> SAVE CHANGES
-                </button>
+                <div />
+                <div className="flex items-center gap-2">
+                  <button
+                    id="cancel-lyrics-edit-btn"
+                    onClick={() => {
+                      setEditableLyricsText(lyrics);
+                      setIsEditingLyrics(false);
+                    }}
+                    className="py-1 px-3 rounded-lg border border-slate-800 hover:bg-slate-900 text-slate-400 text-[10px] font-mono transition-colors cursor-pointer"
+                  >
+                    CANCEL
+                  </button>
+                  <button
+                    id="save-lyrics-edit-btn"
+                    onClick={handleSaveEditedLyrics}
+                    className="py-1 px-3 rounded-lg bg-blue-600 hover:bg-blue-500 text-slate-100 text-[10px] font-semibold flex items-center gap-1 transition-colors cursor-pointer"
+                  >
+                    <Check size={11} /> SAVE CHANGES
+                  </button>
+                </div>
               </>
             ) : (
-              <button
-                id="toggle-lyrics-edit-mode"
-                onClick={() => setIsEditingLyrics(true)}
-                className="py-1 px-2.5 rounded-lg border border-slate-800 hover:bg-slate-900 text-blue-400 text-[10px] font-semibold flex items-center gap-1.5 transition-colors cursor-pointer"
-                title="Edit Lyrics Manual"
-              >
-                <Edit3 size={11} className="text-blue-500" />
-                EDIT LYRICS TEXT
-              </button>
+              <>
+                <button
+                  id="generate-lyrics-btn"
+                  disabled={isGeneratingLyrics}
+                  onClick={handleAutoGenerateLyrics}
+                  className={`py-1 px-2.5 rounded-lg border border-blue-900/50 hover:border-blue-500 bg-blue-950/20 hover:bg-blue-950/80 text-blue-400 text-[10px] font-semibold flex items-center gap-1.5 transition-all cursor-pointer ${
+                    isGeneratingLyrics ? "opacity-90 animate-pulse pointer-events-none" : ""
+                  }`}
+                >
+                  {isGeneratingLyrics ? (
+                    <>
+                      <span className="w-2.5 h-2.5 rounded-full border border-blue-400 border-t-transparent animate-spin shrink-0"></span>
+                      GENERATING...
+                    </>
+                  ) : (
+                    <>
+                      <span>✨ GENERATE LYRICS</span>
+                    </>
+                  )}
+                </button>
+
+                <button
+                  id="toggle-lyrics-edit-mode"
+                  onClick={() => setIsEditingLyrics(true)}
+                  className="py-1 px-2.5 rounded-lg border border-slate-800 hover:bg-slate-900 text-blue-400 text-[10px] font-semibold flex items-center gap-1.5 transition-colors cursor-pointer"
+                  title="Edit Lyrics Manual"
+                >
+                  <Edit3 size={11} className="text-blue-500" />
+                  EDIT LYRICS TEXT
+                </button>
+              </>
             )}
           </div>
+
+          {generationError && (
+            <p className="text-[9px] text-red-400 text-center font-mono font-semibold bg-red-950/20 py-1.5 px-3.5 rounded-xl border border-red-900/30 mt-2 select-text">
+              ⚠️ {generationError}
+            </p>
+          )}
         </div>
 
         <p className="text-[10px] text-slate-500 leading-snug font-sans text-center">
@@ -335,17 +435,35 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
         </p>
       </div>
 
-      {/* Download Action fixed down bar */}
-      <div className="fixed bottom-0 left-0 right-0 sm:absolute bg-gradient-to-t from-slate-950 via-slate-950/95 to-transparent p-4 flex justify-center z-45 border-t border-slate-900/60 pb-5">
-        <button
-          id="player-download-trigger"
-          onClick={handleDownloadStructuredSong}
-          className="w-full max-w-[390px] py-4 px-6 rounded-2xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold tracking-wider text-sm flex items-center justify-center gap-2.5 shadow-lg shadow-emerald-900/40 hover:shadow-emerald-500/20 active:scale-[0.98] transition-all"
-        >
-          <Download size={17} />
-          DOWNLOAD LYRIC-EMBEDDED SONG (.WAV)
-        </button>
+      {/* Studio Output Specs Card */}
+      <div className="bg-slate-900/80 border border-slate-800 rounded-2xl p-4 flex flex-col gap-2 font-mono text-xs text-slate-400">
+        <div className="flex justify-between border-b border-slate-800/80 pb-1.5">
+          <span>OUTPUT FORMAT</span>
+          <span className="text-slate-200 font-bold">16-bit PCM Stereo WAV</span>
+        </div>
+        <div className="flex justify-between border-b border-slate-800/80 pb-1.5">
+          <span>SAMPLING RATE</span>
+          <span className="text-slate-200 font-bold">44.1 kHz Studio Quality</span>
+        </div>
+        <div className="flex justify-between">
+          <span>METADATA TAG</span>
+          <span className="text-blue-400 font-bold">ID3v2 USLT Embedded</span>
+        </div>
       </div>
     </div>
-  );
+  </div>
+
+  {/* Mobile Download Action fixed bottom bar */}
+  <div className="lg:hidden fixed bottom-0 left-0 right-0 bg-gradient-to-t from-slate-950 via-slate-950/95 to-transparent p-4 flex justify-center z-45 border-t border-slate-900/60 pb-5">
+    <button
+      id="player-download-trigger"
+      onClick={handleDownloadStructuredSong}
+      className="w-full max-w-[390px] py-4 px-6 rounded-2xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold tracking-wider text-sm flex items-center justify-center gap-2.5 shadow-lg shadow-emerald-900/40 hover:shadow-emerald-500/20 active:scale-[0.98] transition-all"
+    >
+      <Download size={17} />
+      DOWNLOAD LYRIC-EMBEDDED SONG (.WAV)
+    </button>
+  </div>
+</div>
+);
 };

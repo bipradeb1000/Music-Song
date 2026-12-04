@@ -10,6 +10,16 @@ export interface AudioClip {
   speed: number; // play speed factor
   equalizer?: EqualizerSettings;
   dynamicAudio?: DynamicAudioSettings;
+  voiceSettings?: VoiceSettings;
+}
+
+export interface VoiceSettings {
+  isEnabled: boolean;
+  filterType: string; // "neutral", "warm", "bright", "deep", "temple", "antique", "robot", "cosmic", "megaphone", "harmony"
+  reverbAmount: number; // 0 to 100
+  echoLevel: number; // 0 to 100
+  noiseCancellation: boolean;
+  vocalEnhancement: boolean;
 }
 
 export interface TrackChannel {

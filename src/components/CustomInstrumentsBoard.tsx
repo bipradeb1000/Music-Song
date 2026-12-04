@@ -120,6 +120,27 @@ export const CustomInstrumentsBoard: React.FC<CustomInstrumentsBoardProps> = ({
   externalAnalyser,
 }) => {
   const [selectedInst, setSelectedInst] = useState<CustomInstrument | null>(null);
+
+  // Synchronize browser history / mobile device back button with Instrument selection details
+  useEffect(() => {
+    if (selectedInst) {
+      window.history.pushState({ view: "instrument_detail", instrumentId: selectedInst.id }, "");
+    }
+  }, [selectedInst]);
+
+  useEffect(() => {
+    const handlePopState = (event: PopStateEvent) => {
+      const state = event.state;
+      if (selectedInst && (!state || state.view !== "instrument_detail")) {
+        setSelectedInst(null);
+      }
+    };
+
+    window.addEventListener("popstate", handlePopState);
+    return () => {
+      window.removeEventListener("popstate", handlePopState);
+    };
+  }, [selectedInst]);
   const [categoryFilter, setCategoryFilter] = useState<string>("all");
   const [isStudioPanelExpanded, setIsStudioPanelExpanded] = useState<boolean>(false);
   
@@ -133,6 +154,10 @@ export const CustomInstrumentsBoard: React.FC<CustomInstrumentsBoardProps> = ({
   const [isPlayingBack, setIsPlayingBack] = useState(false);
   const [isPlaybackPaused, setIsPlaybackPaused] = useState(false);
   const [isRecordingPaused, setIsRecordingPaused] = useState(false);
+  
+  // High fidelity adding / clip finalization baking animation progress
+  const [isAddingProgress, setIsAddingProgress] = useState(false);
+  const [addPercentage, setAddPercentage] = useState(0);
   
   const playbackTimersRef = useRef<NodeJS.Timeout[]>([]);
   const activeOscillatorsRef = useRef<(() => void)[]>([]);
@@ -1990,7 +2015,12 @@ export const CustomInstrumentsBoard: React.FC<CustomInstrumentsBoardProps> = ({
       return;
     }
 
+    if (isAddingProgress) return;
+
     stopPlayback();
+    setIsAddingProgress(true);
+    setAddPercentage(0);
+
     const lastNote = recordedNotes[recordedNotes.length - 1];
     // Keep exact length with high-fidelity limit of 180 seconds to allow long complete plays
     const sequenceDuration = Math.min(180.0, Math.max(2.0, (lastNote?.time || 0) + (lastNote?.duration || 0.8)));
@@ -2012,43 +2042,62 @@ export const CustomInstrumentsBoard: React.FC<CustomInstrumentsBoardProps> = ({
       }
     });
 
-    try {
-      const renderedBuffer = await offlineCtx.startRendering();
+    // Beautiful animated compilation steps showing percent progress glow!
+    const durationMs = 1200; // 1.2 second high-fidelity tactile transition
+    const totalSteps = 30;
+    const stepInterval = durationMs / totalSteps;
+    let currentStep = 0;
 
-      // Package synthesized content inside a portable AudioClip format
-      const newClip: AudioClip = {
-        id: `custom-inst-recording-${Date.now()}`,
-        name: `${selectedInst?.name || "Instrument"} Solo Rec`,
-        trackId: "instrument",
-        buffer: renderedBuffer,
-        duration: sequenceDuration,
-        startOffset: 0.0, // starts straight at the track's default timeline
-        startInCut: 0.0,
-        durationInCut: sequenceDuration,
-        speed: 1.0,
-        equalizer: {
-          isEnabled: true,
-          hz60: 0,
-          hz230: 0,
-          hz910: 0,
-          hz3600: 0,
-          hz14000: 0,
-          isBassBoost: false,
-          isSurroundSound: false,
-        },
-        dynamicAudio: {
-          lowFreq: 1.0,
-          medFreq: 1.0,
-          highFreq: 1.0,
-        },
-      };
+    const intervalId = setInterval(async () => {
+      currentStep++;
+      const currentPct = Math.min(100, Math.round((currentStep / totalSteps) * 100));
+      setAddPercentage(currentPct);
 
-      onAddRecordedClip(newClip);
-      onClose();
-    } catch (e) {
-      console.error("Failed to render offline synthesizer buffer", e);
-      alert("Sound rendering failed. Please try playing a shorter melody loop.");
-    }
+      if (currentStep >= totalSteps) {
+        clearInterval(intervalId);
+        try {
+          const renderedBuffer = await offlineCtx.startRendering();
+
+          // Package synthesized content inside a portable AudioClip format
+          const newClip: AudioClip = {
+            id: `custom-inst-recording-${Date.now()}`,
+            name: `${selectedInst?.name || "Instrument"} Solo Rec`,
+            trackId: "instrument",
+            buffer: renderedBuffer,
+            duration: sequenceDuration,
+            startOffset: 0.0, // starts straight at the track's default timeline
+            startInCut: 0.0,
+            durationInCut: sequenceDuration,
+            speed: 1.0,
+            equalizer: {
+              isEnabled: true,
+              hz60: 0,
+              hz230: 0,
+              hz910: 0,
+              hz3600: 0,
+              hz14000: 0,
+              isBassBoost: false,
+              isSurroundSound: false,
+            },
+            dynamicAudio: {
+              lowFreq: 1.0,
+              medFreq: 1.0,
+              highFreq: 1.0,
+            },
+          };
+
+          onAddRecordedClip(newClip);
+          setIsAddingProgress(false);
+          setAddPercentage(0);
+          onClose();
+        } catch (e) {
+          console.error("Failed to render offline synthesizer buffer", e);
+          alert("Sound rendering failed. Please try playing a shorter melody loop.");
+          setIsAddingProgress(false);
+          setAddPercentage(0);
+        }
+      }
+    }, stepInterval);
   };
 
   return (
@@ -2064,13 +2113,15 @@ export const CustomInstrumentsBoard: React.FC<CustomInstrumentsBoardProps> = ({
           <span className="text-[10px] text-slate-500 mt-0.5">Program, record and convert notes instantly into high-fidelity layers</span>
         </div>
         
-        <button 
-          onClick={onClose} 
-          className="p-1 px-3 border border-slate-800 rounded-lg bg-slate-900 hover:bg-slate-800 text-slate-400 hover:text-white transition-all text-xs flex items-center gap-1 font-bold"
-        >
-          <X size={14} />
-          <span>Exit Rack</span>
-        </button>
+        {!selectedInst && (
+          <button 
+            onClick={onClose} 
+            className="p-1 px-3 border border-slate-800 rounded-lg bg-slate-900 hover:bg-slate-800 text-slate-400 hover:text-white transition-all text-xs flex items-center gap-1 font-bold"
+          >
+            <X size={14} />
+            <span>Exit Rack</span>
+          </button>
+        )}
       </div>
 
       {/* Main split display: Instrument selector left, advance workspace right */}
@@ -2148,6 +2199,7 @@ export const CustomInstrumentsBoard: React.FC<CustomInstrumentsBoardProps> = ({
                   stopPlayback();
                   setSelectedInst(null);
                   setIsRecording(false);
+                  window.history.back();
                 }}
                 className="text-xs font-bold text-blue-400 bg-blue-950/40 border border-blue-900/30 px-3 py-1.5 rounded-lg hover:bg-blue-950/80"
               >
@@ -2243,11 +2295,47 @@ export const CustomInstrumentsBoard: React.FC<CustomInstrumentsBoardProps> = ({
               {/* Add Master Loop Button - only appears after something is recorded! */}
               {recordedNotes.length > 0 && (
                 <button
+                  disabled={isAddingProgress}
                   onClick={addRecordedProjectTrack}
-                  className="p-1.5 px-3.5 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold rounded-lg flex items-center gap-1.5 shadow-lg shadow-emerald-950 border border-emerald-700 text-center animate-fade-in"
+                  style={{
+                    boxShadow: isAddingProgress 
+                      ? `0 0 ${15 + (addPercentage * 0.65)}px ${4 + (addPercentage * 0.12)}px rgba(16, 185, 129, ${0.4 + (addPercentage * 0.006)}), 0 0 ${8 + (addPercentage * 0.35)}px rgba(52, 211, 153, ${0.3 + (addPercentage * 0.007)})` 
+                      : "0 10px 20px -5px rgba(6, 78, 59, 0.45), 0 4px 6px -2px rgba(6, 78, 59, 0.3)"
+                  }}
+                  className={`p-2 px-5 text-white text-xs font-bold rounded-xl flex items-center gap-2 border text-center transition-all duration-100 ease-out relative overflow-hidden select-none ${
+                    isAddingProgress 
+                      ? "bg-slate-950 border-emerald-400 text-emerald-300 scale-[1.06] brightness-125 font-black uppercase" 
+                      : "bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 hover:scale-[1.04] active:scale-[0.97] border-emerald-500/60 cursor-pointer shadow-lg shadow-emerald-950/50"
+                  }`}
                 >
-                  <Check size={14} className="stroke-[3px]" />
-                  <span>Add</span>
+                  {isAddingProgress ? (
+                    <div className="flex items-center gap-2 relative z-10">
+                      {/* Active green pulsing ring indicator */}
+                      <span className="relative flex h-2.5 w-2.5 shrink-0">
+                        <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
+                        <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-emerald-500"></span>
+                      </span>
+                      <span className="font-mono tracking-widest text-[10px] uppercase font-black drop-shadow-[0_0_10px_rgba(52,211,153,0.8)]">
+                        Adding... {100 - addPercentage}% Parts Left
+                      </span>
+                    </div>
+                  ) : (
+                    <div className="flex items-center gap-1.5 relative z-10">
+                      <Check size={14} className="stroke-[3px] mr-0.5" />
+                      <span>Add ({recordedNotes.length} Notes)</span>
+                    </div>
+                  )}
+
+                  {/* Absolute premium glowing scan-line flash wave overlay */}
+                  {isAddingProgress && (
+                    <div 
+                      className="absolute inset-y-0 left-0 bg-gradient-to-r from-transparent via-emerald-400/30 to-emerald-300/65 pointer-events-none transition-all duration-100 mix-blend-screen"
+                      style={{ 
+                        width: `${addPercentage}%`,
+                        boxShadow: "inset -12px 0 15px rgba(52, 211, 153, 0.6), 0 0 20px rgba(52, 211, 153, 0.8)"
+                      }}
+                    />
+                  )}
                 </button>
               )}
             </div>

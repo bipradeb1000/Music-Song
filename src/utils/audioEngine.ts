@@ -1,4 +1,33 @@
-import { AudioClip, EqualizerSettings, DynamicAudioSettings } from "../types";
+import { AudioClip, EqualizerSettings, DynamicAudioSettings, VoiceSettings } from "../types";
+
+export interface VoiceNodes {
+  dryGain: GainNode;
+  wetGain: GainNode;
+  // Noise cancellation
+  noiseHP: BiquadFilterNode;
+  noiseLP: BiquadFilterNode;
+  // Vocal enhancement
+  enhanceComp: DynamicsCompressorNode;
+  enhancePresence: BiquadFilterNode;
+  // Vocal filters
+  toneFilter1: BiquadFilterNode;
+  toneFilter2: BiquadFilterNode;
+  toneDrive: GainNode;
+  toneComp: DynamicsCompressorNode;
+  toneDelay: DelayNode;
+  toneDelayGain: GainNode;
+  // Echo settings
+  echoDelay: DelayNode;
+  echoFeedback: GainNode;
+  echoWet: GainNode;
+  // Reverb settings
+  verbA: DelayNode;
+  verbB: DelayNode;
+  verbC: DelayNode;
+  verbGainA: GainNode;
+  verbGainB: GainNode;
+  verbGainC: GainNode;
+}
 
 // Class to handle procedural sound synthesis and real-time audio playback nodes
 export class AudioEngine {
@@ -23,6 +52,7 @@ export class AudioEngine {
     highShelf?: BiquadFilterNode;
     surroundGain?: GainNode;
     surroundDelay?: DelayNode;
+    voiceNodes?: VoiceNodes;
   }[] = [];
   private isCurrentlyPlayingTimeline: boolean = false;
   private timelineStartTime: number = 0;
@@ -248,16 +278,561 @@ export class AudioEngine {
     return buffer;
   }
 
+  // Voice Effects Processor Node chain applying filters, noise gate, enhancement compression, reverb and feedback echo
+  private applyVoiceEffectsChain(
+    ctx: BaseAudioContext,
+    inputNode: AudioNode,
+    destination: AudioNode,
+    voice: VoiceSettings | undefined,
+    time: number
+  ): AudioNode {
+    if (!voice || !voice.isEnabled) {
+      inputNode.connect(destination);
+      return inputNode;
+    }
+
+    let finalNode = inputNode;
+
+    // 1. Noise Cancellation Simulation (Highpass below 80hz, Lowpass above 11.5Khz to remove rumble and hiss)
+    if (voice.noiseCancellation) {
+      const rumFil = ctx.createBiquadFilter();
+      rumFil.type = "highpass";
+      rumFil.frequency.setValueAtTime(80, time);
+      finalNode.connect(rumFil);
+      finalNode = rumFil;
+
+      const hissFil = ctx.createBiquadFilter();
+      hissFil.type = "lowpass";
+      hissFil.frequency.setValueAtTime(11500, time);
+      finalNode.connect(hissFil);
+      finalNode = hissFil;
+    }
+
+    // 2. Vocal Enhancement (Dynamics compressor + crystal presence boost)
+    if (voice.vocalEnhancement) {
+      const comp = ctx.createDynamicsCompressor();
+      comp.threshold.setValueAtTime(-20, time);
+      comp.knee.setValueAtTime(25, time);
+      comp.ratio.setValueAtTime(4, time);
+      comp.attack.setValueAtTime(0.005, time);
+      comp.release.setValueAtTime(0.18, time);
+      finalNode.connect(comp);
+      finalNode = comp;
+
+      const crystalPresence = ctx.createBiquadFilter();
+      crystalPresence.type = "peaking";
+      crystalPresence.frequency.setValueAtTime(3600, time);
+      crystalPresence.Q.setValueAtTime(1.1, time);
+      crystalPresence.gain.setValueAtTime(4.5, time);
+      finalNode.connect(crystalPresence);
+      finalNode = crystalPresence;
+    }
+
+    // 3. 10 Different Vocal & Singing Filters
+    if (voice.filterType && voice.filterType !== "neutral" && voice.filterType !== "none") {
+      switch (voice.filterType) {
+        case "warm": {
+          const warmPeak = ctx.createBiquadFilter();
+          warmPeak.type = "peaking";
+          warmPeak.frequency.setValueAtTime(200, time);
+          warmPeak.Q.setValueAtTime(0.8, time);
+          warmPeak.gain.setValueAtTime(4.0, time);
+          finalNode.connect(warmPeak);
+          
+          const rollOff = ctx.createBiquadFilter();
+          rollOff.type = "lowpass";
+          rollOff.frequency.setValueAtTime(8000, time);
+          warmPeak.connect(rollOff);
+          finalNode = rollOff;
+          break;
+        }
+        case "bright": {
+          const brightShimmer = ctx.createBiquadFilter();
+          brightShimmer.type = "peaking";
+          brightShimmer.frequency.setValueAtTime(7200, time);
+          brightShimmer.Q.setValueAtTime(1.0, time);
+          brightShimmer.gain.setValueAtTime(5.5, time);
+          finalNode.connect(brightShimmer);
+          finalNode = brightShimmer;
+          break;
+        }
+        case "deep": {
+          const baritoneBoost = ctx.createBiquadFilter();
+          baritoneBoost.type = "peaking";
+          baritoneBoost.frequency.setValueAtTime(140, time);
+          baritoneBoost.Q.setValueAtTime(0.7, time);
+          baritoneBoost.gain.setValueAtTime(6.0, time);
+          finalNode.connect(baritoneBoost);
+          
+          const presenceCut = ctx.createBiquadFilter();
+          presenceCut.type = "peaking";
+          presenceCut.frequency.setValueAtTime(2400, time);
+          presenceCut.Q.setValueAtTime(0.5, time);
+          presenceCut.gain.setValueAtTime(-2.0, time);
+          baritoneBoost.connect(presenceCut);
+          finalNode = presenceCut;
+          break;
+        }
+        case "temple": {
+          const templeBoost = ctx.createBiquadFilter();
+          templeBoost.type = "highshelf";
+          templeBoost.frequency.setValueAtTime(4500, time);
+          templeBoost.gain.setValueAtTime(3.5, time);
+          finalNode.connect(templeBoost);
+          finalNode = templeBoost;
+          break;
+        }
+        case "antique": {
+          const antiqueBand = ctx.createBiquadFilter();
+          antiqueBand.type = "bandpass";
+          antiqueBand.frequency.setValueAtTime(1250, time);
+          antiqueBand.Q.setValueAtTime(1.8, time);
+          finalNode.connect(antiqueBand);
+          finalNode = antiqueBand;
+          break;
+        }
+        case "robot": {
+          const res1 = ctx.createBiquadFilter();
+          res1.type = "peaking";
+          res1.frequency.setValueAtTime(190, time);
+          res1.Q.setValueAtTime(18.0, time);
+          res1.gain.setValueAtTime(12.0, time);
+          finalNode.connect(res1);
+
+          const res2 = ctx.createBiquadFilter();
+          res2.type = "peaking";
+          res2.frequency.setValueAtTime(380, time);
+          res2.Q.setValueAtTime(18.0, time);
+          res2.gain.setValueAtTime(12.0, time);
+          res1.connect(res2);
+          finalNode = res2;
+          break;
+        }
+        case "cosmic": {
+          const sweep = ctx.createBiquadFilter();
+          sweep.type = "peaking";
+          sweep.frequency.setValueAtTime(2500, time);
+          sweep.Q.setValueAtTime(9.0, time);
+          sweep.gain.setValueAtTime(11.0, time);
+          finalNode.connect(sweep);
+          finalNode = sweep;
+          break;
+        }
+        case "megaphone": {
+          const band = ctx.createBiquadFilter();
+          band.type = "bandpass";
+          band.frequency.setValueAtTime(980, time);
+          band.Q.setValueAtTime(2.0, time);
+          finalNode.connect(band);
+
+          const drive = ctx.createGain();
+          drive.gain.setValueAtTime(3.2, time);
+          band.connect(drive);
+
+          const compLimit = ctx.createDynamicsCompressor();
+          compLimit.threshold.setValueAtTime(-5, time);
+          compLimit.ratio.setValueAtTime(20, time);
+          drive.connect(compLimit);
+          finalNode = compLimit;
+          break;
+        }
+        case "harmony": {
+          const delayHarmNode = ctx.createDelay(0.1);
+          delayHarmNode.delayTime.setValueAtTime(0.018, time);
+          
+          const combo = ctx.createGain();
+          combo.gain.setValueAtTime(0.55, time);
+
+          finalNode.connect(delayHarmNode);
+          delayHarmNode.connect(combo);
+          
+          finalNode.connect(combo);
+          finalNode = combo;
+          break;
+        }
+        default:
+          break;
+      }
+    }
+
+    // 4. Echo Processing
+    if (voice.echoLevel > 0) {
+      const delayNode = ctx.createDelay(2.0);
+      const feedbackNode = ctx.createGain();
+      const wetGainNode = ctx.createGain();
+
+      const delayDuration = 0.38;
+      const feedbackAmount = (voice.echoLevel / 100) * 0.55;
+      const wetPower = (voice.echoLevel / 100) * 0.75;
+
+      delayNode.delayTime.setValueAtTime(delayDuration, time);
+      feedbackNode.gain.setValueAtTime(feedbackAmount, time);
+      wetGainNode.gain.setValueAtTime(wetPower, time);
+
+      finalNode.connect(delayNode);
+      delayNode.connect(feedbackNode);
+      feedbackNode.connect(delayNode);
+      delayNode.connect(wetGainNode);
+
+      finalNode.connect(destination);
+      wetGainNode.connect(destination);
+    } else {
+      finalNode.connect(destination);
+    }
+
+    // 5. Lush Singing Reverb Simulation
+    if (voice.reverbAmount > 0) {
+      const verbA = ctx.createDelay(1.0);
+      const verbB = ctx.createDelay(1.0);
+      const verbC = ctx.createDelay(1.0);
+
+      verbA.delayTime.setValueAtTime(0.048, time);
+      verbB.delayTime.setValueAtTime(0.072, time);
+      verbC.delayTime.setValueAtTime(0.096, time);
+
+      const wetLevel1 = ctx.createGain();
+      const wetLevel2 = ctx.createGain();
+      const wetLevel3 = ctx.createGain();
+
+      const wetM = (voice.reverbAmount / 100);
+      wetLevel1.gain.setValueAtTime(0.42 * wetM, time);
+      wetLevel2.gain.setValueAtTime(0.38 * wetM, time);
+      wetLevel3.gain.setValueAtTime(0.32 * wetM, time);
+
+      finalNode.connect(verbA);
+      finalNode.connect(verbB);
+      finalNode.connect(verbC);
+
+      verbA.connect(wetLevel1);
+      verbB.connect(wetLevel2);
+      verbC.connect(wetLevel3);
+
+      wetLevel1.connect(destination);
+      wetLevel2.connect(destination);
+      wetLevel3.connect(destination);
+    }
+
+    return finalNode;
+  }
+
+  private createVoiceEffectsNodes(
+    ctx: BaseAudioContext,
+    time: number
+  ): VoiceNodes {
+    const dryGain = ctx.createGain();
+    const wetGain = ctx.createGain();
+
+    // NC Filters
+    const noiseHP = ctx.createBiquadFilter();
+    noiseHP.type = "highpass";
+    noiseHP.frequency.setValueAtTime(20, time);
+
+    const noiseLP = ctx.createBiquadFilter();
+    noiseLP.type = "lowpass";
+    noiseLP.frequency.setValueAtTime(22000, time);
+
+    // Enhance Comp
+    const enhanceComp = ctx.createDynamicsCompressor();
+    enhanceComp.threshold.setValueAtTime(0, time);
+    enhanceComp.knee.setValueAtTime(25, time);
+    enhanceComp.ratio.setValueAtTime(1, time);
+    enhanceComp.attack.setValueAtTime(0.005, time);
+    enhanceComp.release.setValueAtTime(0.18, time);
+
+    const enhancePresence = ctx.createBiquadFilter();
+    enhancePresence.type = "peaking";
+    enhancePresence.frequency.setValueAtTime(3600, time);
+    enhancePresence.Q.setValueAtTime(1.1, time);
+    enhancePresence.gain.setValueAtTime(0, time);
+
+    // Vocal filters
+    const toneFilter1 = ctx.createBiquadFilter();
+    toneFilter1.type = "peaking";
+    toneFilter1.frequency.setValueAtTime(1000, time);
+    toneFilter1.gain.setValueAtTime(0, time);
+
+    const toneFilter2 = ctx.createBiquadFilter();
+    toneFilter2.type = "peaking";
+    toneFilter2.frequency.setValueAtTime(1000, time);
+    toneFilter2.gain.setValueAtTime(0, time);
+
+    const toneDrive = ctx.createGain();
+    toneDrive.gain.setValueAtTime(1.0, time);
+
+    const toneComp = ctx.createDynamicsCompressor();
+    toneComp.threshold.setValueAtTime(0, time);
+    toneComp.ratio.setValueAtTime(1, time);
+
+    const toneDelay = ctx.createDelay(0.1);
+    toneDelay.delayTime.setValueAtTime(0.018, time);
+
+    const toneDelayGain = ctx.createGain();
+    toneDelayGain.gain.setValueAtTime(0.0, time);
+
+    // Echo Delay Path
+    const echoDelay = ctx.createDelay(2.0);
+    echoDelay.delayTime.setValueAtTime(0.38, time);
+
+    const echoFeedback = ctx.createGain();
+    echoFeedback.gain.setValueAtTime(0.0, time);
+
+    const echoWet = ctx.createGain();
+    echoWet.gain.setValueAtTime(0.0, time);
+
+    // Reverb Delay Path
+    const verbA = ctx.createDelay(1.0);
+    verbA.delayTime.setValueAtTime(0.048, time);
+    const verbB = ctx.createDelay(1.0);
+    verbB.delayTime.setValueAtTime(0.072, time);
+    const verbC = ctx.createDelay(1.0);
+    verbC.delayTime.setValueAtTime(0.096, time);
+
+    const verbGainA = ctx.createGain();
+    verbGainA.gain.setValueAtTime(0.0, time);
+    const verbGainB = ctx.createGain();
+    verbGainB.gain.setValueAtTime(0.0, time);
+    const verbGainC = ctx.createGain();
+    verbGainC.gain.setValueAtTime(0.0, time);
+
+    return {
+      dryGain,
+      wetGain,
+      noiseHP,
+      noiseLP,
+      enhanceComp,
+      enhancePresence,
+      toneFilter1,
+      toneFilter2,
+      toneDrive,
+      toneComp,
+      toneDelay,
+      toneDelayGain,
+      echoDelay,
+      echoFeedback,
+      echoWet,
+      verbA,
+      verbB,
+      verbC,
+      verbGainA,
+      verbGainB,
+      verbGainC,
+    };
+  }
+
+  private connectVoiceNodesChain(
+    input: AudioNode,
+    output: AudioNode,
+    n: VoiceNodes
+  ) {
+    const ctx = n.dryGain.context;
+
+    // DRY path: input -> dryGain -> output
+    input.connect(n.dryGain);
+    n.dryGain.connect(output);
+
+    // NC Path
+    input.connect(n.noiseHP);
+    n.noiseHP.connect(n.noiseLP);
+    n.noiseLP.connect(n.enhanceComp);
+    n.enhanceComp.connect(n.enhancePresence);
+    n.enhancePresence.connect(n.toneFilter1);
+    n.toneFilter1.connect(n.toneFilter2);
+
+    // Splits for Dual-Voice:
+    n.toneFilter2.connect(n.toneDrive);
+    n.toneDrive.connect(n.toneComp);
+
+    n.toneFilter2.connect(n.toneDelay);
+    n.toneDelay.connect(n.toneDelayGain);
+
+    const wetJunction = ctx.createGain();
+    wetJunction.gain.setValueAtTime(1.0, ctx.currentTime);
+
+    n.toneComp.connect(wetJunction);
+    n.toneDelayGain.connect(wetJunction);
+
+    // Direct wet path to wetGain output
+    wetJunction.connect(n.wetGain);
+
+    // Echo pathway
+    wetJunction.connect(n.echoDelay);
+    n.echoDelay.connect(n.echoFeedback);
+    n.echoFeedback.connect(n.echoDelay);
+    n.echoDelay.connect(n.echoWet);
+    n.echoWet.connect(n.wetGain);
+
+    // Reverb pathways
+    wetJunction.connect(n.verbA);
+    wetJunction.connect(n.verbB);
+    wetJunction.connect(n.verbC);
+
+    n.verbA.connect(n.verbGainA);
+    n.verbB.connect(n.verbGainB);
+    n.verbC.connect(n.verbGainC);
+
+    n.verbGainA.connect(n.wetGain);
+    n.verbGainB.connect(n.wetGain);
+    n.verbGainC.connect(n.wetGain);
+
+    // Connect wetGain to final output!
+    n.wetGain.connect(output);
+  }
+
+  private applyVoiceNodesParameters(
+    voiceNodes: VoiceNodes,
+    voice: VoiceSettings | undefined,
+    time: number
+  ) {
+    const isEnabled = !!(voice && voice.isEnabled);
+    
+    // Set Dry/Wet balance cleanly
+    voiceNodes.dryGain.gain.setTargetAtTime(isEnabled ? 0.0 : 1.0, time, 0.01);
+    voiceNodes.wetGain.gain.setTargetAtTime(isEnabled ? 1.0 : 0.0, time, 0.01);
+
+    if (!voice) return;
+
+    // 1. Noise Cancellation
+    if (voice.noiseCancellation) {
+      voiceNodes.noiseHP.frequency.setTargetAtTime(80, time, 0.01);
+      voiceNodes.noiseLP.frequency.setTargetAtTime(11500, time, 0.01);
+    } else {
+      voiceNodes.noiseHP.frequency.setTargetAtTime(20, time, 0.01);
+      voiceNodes.noiseLP.frequency.setTargetAtTime(22000, time, 0.01);
+    }
+
+    // 2. Vocal Enhancement
+    if (voice.vocalEnhancement) {
+      voiceNodes.enhanceComp.threshold.setTargetAtTime(-20, time, 0.01);
+      voiceNodes.enhanceComp.ratio.setTargetAtTime(4, time, 0.01);
+      voiceNodes.enhancePresence.gain.setTargetAtTime(4.5, time, 0.01);
+    } else {
+      voiceNodes.enhanceComp.threshold.setTargetAtTime(0, time, 0.01);
+      voiceNodes.enhanceComp.ratio.setTargetAtTime(1, time, 0.01);
+      voiceNodes.enhancePresence.gain.setTargetAtTime(0, time, 0.01);
+    }
+
+    // 3. 10 Vocal & Singing Filters
+    const type = voice.filterType || "neutral";
+    
+    // Reset to Flat bypass first
+    voiceNodes.toneFilter1.type = "peaking";
+    voiceNodes.toneFilter1.gain.setTargetAtTime(0, time, 0.01);
+
+    voiceNodes.toneFilter2.type = "peaking";
+    voiceNodes.toneFilter2.gain.setTargetAtTime(0, time, 0.01);
+
+    voiceNodes.toneDrive.gain.setTargetAtTime(1.0, time, 0.01);
+    voiceNodes.toneComp.threshold.setTargetAtTime(0, time, 0.01);
+    voiceNodes.toneComp.ratio.setTargetAtTime(1, time, 0.01);
+    voiceNodes.toneDelayGain.gain.setTargetAtTime(0.0, time, 0.01);
+
+    switch (type) {
+      case "warm":
+        voiceNodes.toneFilter1.type = "peaking";
+        voiceNodes.toneFilter1.frequency.setTargetAtTime(200, time, 0.01);
+        voiceNodes.toneFilter1.Q.setTargetAtTime(0.8, time, 0.01);
+        voiceNodes.toneFilter1.gain.setTargetAtTime(4.0, time, 0.01);
+        
+        voiceNodes.toneFilter2.type = "lowpass";
+        voiceNodes.toneFilter2.frequency.setTargetAtTime(8000, time, 0.01);
+        break;
+      case "bright":
+        voiceNodes.toneFilter1.type = "peaking";
+        voiceNodes.toneFilter1.frequency.setTargetAtTime(7200, time, 0.01);
+        voiceNodes.toneFilter1.Q.setTargetAtTime(1.0, time, 0.01);
+        voiceNodes.toneFilter1.gain.setTargetAtTime(5.5, time, 0.01);
+        break;
+      case "deep":
+        voiceNodes.toneFilter1.type = "peaking";
+        voiceNodes.toneFilter1.frequency.setTargetAtTime(140, time, 0.01);
+        voiceNodes.toneFilter1.Q.setTargetAtTime(0.7, time, 0.01);
+        voiceNodes.toneFilter1.gain.setTargetAtTime(6.0, time, 0.01);
+        
+        voiceNodes.toneFilter2.type = "peaking";
+        voiceNodes.toneFilter2.frequency.setTargetAtTime(2400, time, 0.01);
+        voiceNodes.toneFilter2.Q.setTargetAtTime(0.5, time, 0.01);
+        voiceNodes.toneFilter2.gain.setTargetAtTime(-2.0, time, 0.01);
+        break;
+      case "temple":
+        voiceNodes.toneFilter1.type = "highshelf";
+        voiceNodes.toneFilter1.frequency.setTargetAtTime(4500, time, 0.01);
+        voiceNodes.toneFilter1.gain.setTargetAtTime(3.5, time, 0.01);
+        break;
+      case "antique":
+        voiceNodes.toneFilter1.type = "bandpass";
+        voiceNodes.toneFilter1.frequency.setTargetAtTime(1250, time, 0.01);
+        voiceNodes.toneFilter1.Q.setTargetAtTime(1.8, time, 0.01);
+        break;
+      case "robot":
+        voiceNodes.toneFilter1.type = "peaking";
+        voiceNodes.toneFilter1.frequency.setTargetAtTime(190, time, 0.01);
+        voiceNodes.toneFilter1.Q.setTargetAtTime(18.0, time, 0.01);
+        voiceNodes.toneFilter1.gain.setTargetAtTime(12.0, time, 0.01);
+
+        voiceNodes.toneFilter2.type = "peaking";
+        voiceNodes.toneFilter2.frequency.setTargetAtTime(380, time, 0.01);
+        voiceNodes.toneFilter2.Q.setTargetAtTime(18.0, time, 0.01);
+        voiceNodes.toneFilter2.gain.setTargetAtTime(12.0, time, 0.01);
+        break;
+      case "cosmic":
+        voiceNodes.toneFilter1.type = "peaking";
+        voiceNodes.toneFilter1.frequency.setTargetAtTime(2500, time, 0.01);
+        voiceNodes.toneFilter1.Q.setTargetAtTime(9.0, time, 0.01);
+        voiceNodes.toneFilter1.gain.setTargetAtTime(11.0, time, 0.01);
+        break;
+      case "megaphone":
+        voiceNodes.toneFilter1.type = "bandpass";
+        voiceNodes.toneFilter1.frequency.setTargetAtTime(980, time, 0.01);
+        voiceNodes.toneFilter1.Q.setTargetAtTime(2.0, time, 0.01);
+
+        voiceNodes.toneDrive.gain.setTargetAtTime(3.2, time, 0.01);
+        voiceNodes.toneComp.threshold.setTargetAtTime(-5, time, 0.01);
+        voiceNodes.toneComp.ratio.setTargetAtTime(20, time, 0.01);
+        break;
+      case "harmony":
+        voiceNodes.toneDrive.gain.setTargetAtTime(0.55, time, 0.01);
+        voiceNodes.toneDelayGain.gain.setTargetAtTime(0.55, time, 0.01);
+        break;
+      default:
+        break;
+    }
+
+    // 4. Echo Feedback Path
+    const echoFeedbackAmount = voice.echoLevel > 0 ? (voice.echoLevel / 100) * 0.55 : 0;
+    const echoWetPower = voice.echoLevel > 0 ? (voice.echoLevel / 100) * 0.75 : 0;
+
+    voiceNodes.echoFeedback.gain.setTargetAtTime(echoFeedbackAmount, time, 0.01);
+    voiceNodes.echoWet.gain.setTargetAtTime(echoWetPower, time, 0.01);
+
+    // 5. Reverb Path
+    const wetM = voice.reverbAmount / 100;
+    voiceNodes.verbGainA.gain.setTargetAtTime(0.42 * wetM, time, 0.01);
+    voiceNodes.verbGainB.gain.setTargetAtTime(0.38 * wetM, time, 0.01);
+    voiceNodes.verbGainC.gain.setTargetAtTime(0.32 * wetM, time, 0.01);
+  }
+
   // Helper to build a processing chain for a single source node with its specific Equalizer and Dynamic Audio settings.
   public buildClipAudioChain(
     source: AudioBufferSourceNode,
     trackGain: GainNode,
     eq: EqualizerSettings,
     dyn: DynamicAudioSettings,
-    destination: AudioNode
+    voiceOrDestination: VoiceSettings | AudioNode,
+    optionalDestination?: AudioNode
   ) {
     const ctx = this.getContext();
     const now = ctx.currentTime;
+
+    // Smart parsing for backwards compatibility with old 5-parameters call signatures
+    let voice: VoiceSettings | undefined = undefined;
+    let destination: AudioNode;
+
+    if (voiceOrDestination instanceof AudioNode) {
+      destination = voiceOrDestination;
+    } else {
+      voice = voiceOrDestination;
+      destination = optionalDestination!;
+    }
 
     source.connect(trackGain);
     let lastNode: AudioNode = trackGain;
@@ -327,10 +902,19 @@ export class AudioEngine {
       surroundGain.gain.setValueAtTime(0.0, now);
     }
 
-    // Connect both lines to destination
-    lastNode.connect(destination);
+    // Connect vocal processing settings dynamically and then feed to master output & Haas delayed surround wideners
+    const processedVoiceOut = ctx.createGain();
+    processedVoiceOut.gain.setValueAtTime(1.0, now);
+    
+    // Create, connect, and configure real-time voice effects nodes
+    const voiceNodes = this.createVoiceEffectsNodes(ctx, now);
+    this.connectVoiceNodesChain(lastNode, processedVoiceOut, voiceNodes);
+    this.applyVoiceNodesParameters(voiceNodes, voice, now);
 
-    lastNode.connect(surroundDelay);
+    // Route fully processed signal to Destination and Haas delay
+    processedVoiceOut.connect(destination);
+
+    processedVoiceOut.connect(surroundDelay);
     surroundDelay.connect(surroundGain);
     surroundGain.connect(panner);
     panner.connect(destination);
@@ -342,6 +926,7 @@ export class AudioEngine {
       highShelf,
       surroundDelay,
       surroundGain,
+      voiceNodes,
     };
   }
 
@@ -349,7 +934,8 @@ export class AudioEngine {
   public updateActiveClipParams(
     clipId: string,
     eq: EqualizerSettings,
-    dyn: DynamicAudioSettings
+    dyn: DynamicAudioSettings,
+    voice?: VoiceSettings
   ) {
     const activeInfo = this.activeSources.find((s) => s.id === clipId);
     if (!activeInfo) return;
@@ -391,6 +977,10 @@ export class AudioEngine {
         activeInfo.surroundGain.gain.setTargetAtTime(0.0, now, 0.05);
       }
     }
+
+    if (voice && activeInfo.voiceNodes) {
+      this.applyVoiceNodesParameters(activeInfo.voiceNodes, voice, now);
+    }
   }
 
   // Set up the simple, hardware-friendly master output stream routing
@@ -422,16 +1012,35 @@ export class AudioEngine {
   }
 
   // Play custom timeline clips
+  // Play custom timeline clips with optional VoiceSettings support
   public playTimeline(
     clips: AudioClip[],
     eqSettings: EqualizerSettings,
     dynamicAudioSettings: DynamicAudioSettings,
-    onProgress: (currentTime: number) => void,
-    onEnded: () => void,
-    startPos: number = 0
+    arg4: VoiceSettings | ((currentTime: number) => void),
+    arg5?: () => void,
+    arg6?: number | (() => void),
+    arg7?: number
   ) {
     this.stopPlayingTimeline();
     
+    // Parse overloaded arguments to support both 3-arguments callbacks style and new 4-arguments VoiceSettings style
+    let voiceSettings: VoiceSettings | undefined = undefined;
+    let onProgress: (currentTime: number) => void;
+    let onEnded: () => void;
+    let startPos = 0;
+
+    if (typeof arg4 === "function") {
+      onProgress = arg4;
+      onEnded = arg5 as () => void;
+      startPos = (typeof arg6 === "number" ? arg6 : 0);
+    } else {
+      voiceSettings = arg4;
+      onProgress = arg5 as (currentTime: number) => void;
+      onEnded = arg6 as () => void;
+      startPos = arg7 || 0;
+    }
+
     const ctx = this.getContext();
     if (ctx.state === "suspended") {
       ctx.resume();
@@ -470,9 +1079,17 @@ export class AudioEngine {
       // Resolve specific clip settings, fell back to defaults if not added yet
       const eq = clip.equalizer || eqSettings;
       const dyn = clip.dynamicAudio || dynamicAudioSettings;
+      const voice = clip.voiceSettings || voiceSettings;
 
-      // Build chain and get processing nodes
-      const nodes = this.buildClipAudioChain(source, trackGain, eq, dyn, this.masterGain!);
+      // Build chain and get processing nodes with voice settings
+      const nodes = this.buildClipAudioChain(source, trackGain, eq, dyn, voice || {
+        isEnabled: false,
+        filterType: "neutral",
+        reverbAmount: 0,
+        echoLevel: 0,
+        noiseCancellation: false,
+        vocalEnhancement: false
+      }, this.masterGain!);
 
       // Calculate where inside clip to start playing based on current playing offset
       let delayToPlay = 0; // seconds from now to call start()
@@ -563,7 +1180,8 @@ export class AudioEngine {
   public async bakeAndCompileTimeline(
     clips: AudioClip[],
     eqSettings: EqualizerSettings,
-    dynamicAudioSettings: DynamicAudioSettings
+    dynamicAudioSettings: DynamicAudioSettings,
+    voiceSettings?: VoiceSettings
   ): Promise<AudioBuffer> {
     const totalDuration = this.getTimelineLength(clips) || 2.0; // clamp empty to 2.0s
     const sampleRate = 44100;
@@ -590,6 +1208,7 @@ export class AudioEngine {
       // Resolve specific clip settings, fall back to defaults
       const eq = clip.equalizer || eqSettings;
       const dyn = clip.dynamicAudio || dynamicAudioSettings;
+      const voice = clip.voiceSettings || voiceSettings;
 
       source.connect(trackGain);
       let lastNode: AudioNode = trackGain;
@@ -648,7 +1267,12 @@ export class AudioEngine {
       lastNode = highShelf;
 
       // Direct route to master output
-      lastNode.connect(offlineMasterGain);
+      const processedVoiceOut = offlineCtx.createGain();
+      processedVoiceOut.gain.setValueAtTime(1.0, 0);
+
+      this.applyVoiceEffectsChain(offlineCtx, lastNode, processedVoiceOut, voice, 0);
+
+      processedVoiceOut.connect(offlineMasterGain);
 
       // Haas surround delay path if activated
       if (eq.isEnabled && eq.isSurroundSound) {
@@ -661,7 +1285,7 @@ export class AudioEngine {
         const panner = offlineCtx.createStereoPanner();
         panner.pan.setValueAtTime(1.0, 0);
 
-        lastNode.connect(offDelay);
+        processedVoiceOut.connect(offDelay);
         offDelay.connect(offSurroundGain);
         offSurroundGain.connect(panner);
         panner.connect(offlineMasterGain);
