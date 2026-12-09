@@ -3,6 +3,8 @@ import { Music, Activity } from "lucide-react";
 import { MobileFrame } from "./components/MobileFrame";
 import { EditorView } from "./components/EditorView";
 import { PlayerView } from "./components/PlayerView";
+import { PWAInstallButton } from "./components/PWAInstallButton";
+import { OfflineIndicator } from "./components/OfflineIndicator";
 import { AudioEngine } from "./utils/audioEngine";
 import { AudioClip, EqualizerSettings, DynamicAudioSettings, VoiceSettings } from "./types";
 
@@ -310,8 +312,9 @@ export default function App() {
           </div>
         </div>
 
-        {/* Real-time status indicator */}
+        {/* Real-time status indicator & In-app PWA install prompt */}
         <div className="flex items-center gap-2">
+          <PWAInstallButton />
           <div className="flex items-center gap-1.5 bg-slate-950 px-3 py-1.5 rounded-full border border-slate-800">
             <Activity size={12} className="text-blue-500 animate-pulse" />
             <span className="text-[9px] font-mono tracking-widest font-bold text-slate-400 uppercase">
@@ -320,6 +323,7 @@ export default function App() {
           </div>
         </div>
       </header>
+      <OfflineIndicator />
 
       {/* Main workspace container switch */}
       <main id="main-app-content" className="flex-1 flex flex-col relative overflow-hidden overflow-y-auto bg-slate-950">
