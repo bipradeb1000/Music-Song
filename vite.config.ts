@@ -7,6 +7,27 @@ import {VitePWA} from 'vite-plugin-pwa';
 export default defineConfig(() => {
   return {
     plugins: [
+      {
+        name: 'disable-vite-hmr-ws',
+        enforce: 'pre',
+        transform(code, id) {
+          if (id.includes('vite/dist/client/client.mjs')) {
+            return code
+              .replace(
+                'const socket = options.createConnection();',
+                'return; const socket = options.createConnection();',
+              )
+              .replace(
+                'reject(new Error("WebSocket closed without opened."))',
+                'resolve()',
+              )
+              .replace(
+                'ws.send(JSON.stringify(data));',
+                'if (ws && ws.readyState === ws.OPEN) ws.send(JSON.stringify(data));',
+              );
+          }
+        },
+      },
       react(),
       tailwindcss(),
       VitePWA({
@@ -87,7 +108,8 @@ export default defineConfig(() => {
         },
         devOptions: {
           enabled: true,
-          type: 'module',
+          type: 'classic',
+          suppressWarnings: true,
         },
       }),
     ],
