@@ -3,11 +3,21 @@ export interface AudioClip {
   name: string;
   trackId: string;
   buffer: AudioBuffer;
-  duration: number; // in seconds
-  startOffset: number; // when relative to timeline (seconds)
-  startInCut: number; // crop start position (seconds)
-  durationInCut: number; // crop duration (seconds)
-  speed: number; // play speed factor
+  duration: number; // total buffer duration in seconds
+  startOffset: number; // timeline start position in seconds
+  startInCut: number; // crop start position inside buffer (seconds)
+  durationInCut: number; // crop duration inside buffer (seconds)
+  speed: number; // playback rate factor (0.5 to 2.0)
+  pitchCents?: number; // semitone/cent pitch shift (-1200 to +1200)
+  reversed?: boolean; // whether clip audio is reversed
+  volume?: number; // clip gain multiplier (0 to 1.5, default 1.0)
+  pan?: number; // stereo pan (-1 left to +1 right, default 0)
+  muted?: boolean; // mute track in mix
+  solo?: boolean; // solo track in mix
+  fadeIn?: number; // fade-in duration in seconds
+  fadeOut?: number; // fade-out duration in seconds
+  waveformPeaks?: number[]; // cached normalized 0..1 peak envelope for UI rendering
+  color?: string; // optional accent color identifier
   equalizer?: EqualizerSettings;
   dynamicAudio?: DynamicAudioSettings;
   voiceSettings?: VoiceSettings;
@@ -53,7 +63,41 @@ export interface SongPreset {
   subgenre: string;
 }
 
+export const EQ_PRESETS: { id: string; name: string; eq: EqualizerSettings }[] = [
+  {
+    id: "flat",
+    name: "Flat Studio",
+    eq: { isEnabled: true, hz60: 0, hz230: 0, hz910: 0, hz3600: 0, hz14000: 0, isBassBoost: false, isSurroundSound: false },
+  },
+  {
+    id: "bass_heavy",
+    name: "Deep Bass",
+    eq: { isEnabled: true, hz60: 7, hz230: 4, hz910: -1, hz3600: 1, hz14000: 2, isBassBoost: true, isSurroundSound: false },
+  },
+  {
+    id: "vocal_clarity",
+    name: "Vocal Clarity",
+    eq: { isEnabled: true, hz60: -4, hz230: -1, hz910: 3, hz3600: 5, hz14000: 4, isBassBoost: false, isSurroundSound: false },
+  },
+  {
+    id: "warm_acoustic",
+    name: "Warm Acoustic",
+    eq: { isEnabled: true, hz60: 2, hz230: 3, hz910: 1, hz3600: 1, hz14000: -1, isBassBoost: false, isSurroundSound: true },
+  },
+  {
+    id: "pop_master",
+    name: "Modern Pop",
+    eq: { isEnabled: true, hz60: 4, hz230: 1, hz910: -1, hz3600: 3, hz14000: 5, isBassBoost: false, isSurroundSound: true },
+  },
+  {
+    id: "lofi_vintage",
+    name: "Lo-Fi Radio",
+    eq: { isEnabled: true, hz60: 2, hz230: 4, hz910: 2, hz3600: -4, hz14000: -9, isBassBoost: false, isSurroundSound: false },
+  },
+];
+
 export const INDIAN_LANGUAGES = [
+  { code: "english", name: "English (Modern Studio)" },
   { code: "hindi", name: "Hindi (Hinglish)" },
   { code: "bengali", name: "Bengali (Benglish)" },
   { code: "punjabi", name: "Punjabi (Romanized)" },
@@ -62,4 +106,15 @@ export const INDIAN_LANGUAGES = [
   { code: "kannada", name: "Kannada (Romanized)" },
   { code: "marathi", name: "Marathi (Romanized)" },
   { code: "gujarati", name: "Gujarati (Romanized)" },
+];
+
+export const LYRIC_MOODS = [
+  "Romantic & Melodic",
+  "Soulful & Sufi",
+  "Energetic & Festive",
+  "Chill Lo-Fi & Nostalgic",
+  "Devotional & Peaceful",
+  "Cinematic & Epic",
+  "Heartbreak & Emotional",
+  "Upbeat Pop & Dance",
 ];
