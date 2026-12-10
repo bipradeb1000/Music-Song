@@ -29,6 +29,23 @@ export interface VoiceNodes {
   verbGainC: GainNode;
 }
 
+export type MasteringPreset = "transparent" | "warm_vinyl" | "club_punch" | "broadcast" | "acoustic_air";
+
+export interface MasteringOptions {
+  preset: MasteringPreset;
+  normalize: boolean;
+  outputGain: number; // 0.5 to 1.5
+}
+
+export interface AudioBufferStats {
+  peakDb: number;
+  rmsDb: number;
+  peakLinear: number;
+  duration: number;
+  sampleRate: number;
+  channels: number;
+}
+
 // Class to handle procedural sound synthesis and real-time audio playback nodes
 export class AudioEngine {
   private ctx: AudioContext | null = null;
@@ -40,12 +57,15 @@ export class AudioEngine {
   private surroundDelay: DelayNode | null = null;
   private surroundGain: GainNode | null = null;
   private masterGain: GainNode | null = null;
-  
+  private masterLimiter: DynamicsCompressorNode | null = null;
+  private masterVolumeValue: number = 1.0;
+
   // Track playing sources with their individual processing nodes
   private activeSources: {
     id: string;
     source: AudioBufferSourceNode;
     gainNode: GainNode;
+    panNode?: StereoPannerNode;
     eqFilters?: BiquadFilterNode[];
     lowShelf?: BiquadFilterNode;
     midPeak?: BiquadFilterNode;
@@ -76,19 +96,113 @@ export class AudioEngine {
     if (!this.analyserNode) {
       try {
         const ctx = this.getContext();
-        if (!this.masterGain) {
-          this.masterGain = ctx.createGain();
-          this.masterGain.gain.setValueAtTime(1.0, ctx.currentTime);
-        }
-        this.analyserNode = ctx.createAnalyser();
-        this.analyserNode.fftSize = 128;
-        this.masterGain.connect(this.analyserNode);
-        this.analyserNode.connect(ctx.destination);
+        this.ensureMasterBus(ctx);
       } catch (err) {
         console.warn("Failed to lazy initialize master analyser Node", err);
       }
     }
     return this.analyserNode;
+  }
+
+  private ensureMasterBus(ctx: AudioContext) {
+    if (!this.masterGain) {
+      this.masterGain = ctx.createGain();
+      this.masterGain.gain.setValueAtTime(this.masterVolumeValue, ctx.currentTime);
+
+      // Gentle mastering limiter to prevent multi-track digital clipping
+      this.masterLimiter = ctx.createDynamicsCompressor();
+      this.masterLimiter.threshold.setValueAtTime(-1.5, ctx.currentTime);
+      this.masterLimiter.knee.setValueAtTime(6, ctx.currentTime);
+      this.masterLimiter.ratio.setValueAtTime(12, ctx.currentTime);
+      this.masterLimiter.attack.setValueAtTime(0.003, ctx.currentTime);
+      this.masterLimiter.release.setValueAtTime(0.15, ctx.currentTime);
+
+      this.analyserNode = ctx.createAnalyser();
+      this.analyserNode.fftSize = 128;
+
+      this.masterGain.connect(this.masterLimiter);
+      this.masterLimiter.connect(this.analyserNode);
+      this.analyserNode.connect(ctx.destination);
+    }
+  }
+
+  public setMasterVolume(vol: number) {
+    this.masterVolumeValue = Math.max(0, Math.min(1.5, vol));
+    if (this.masterGain && this.ctx) {
+      this.masterGain.gain.setTargetAtTime(this.masterVolumeValue, this.ctx.currentTime, 0.02);
+    }
+  }
+
+  public getMasterVolume(): number {
+    return this.masterVolumeValue;
+  }
+
+  public getCurrentPlayhead(): number {
+    if (!this.isCurrentlyPlayingTimeline || !this.ctx) return this.timelinePauseOffset;
+    return Math.max(0, this.ctx.currentTime - this.timelineStartTime);
+  }
+
+  public getIsPlaying(): boolean {
+    return this.isCurrentlyPlayingTimeline;
+  }
+
+  public reverseAudioBuffer(buffer: AudioBuffer): AudioBuffer {
+    const ctx = this.getContext();
+    const reversed = ctx.createBuffer(buffer.numberOfChannels, buffer.length, buffer.sampleRate);
+    for (let c = 0; c < buffer.numberOfChannels; c++) {
+      const src = buffer.getChannelData(c);
+      const dst = reversed.getChannelData(c);
+      for (let i = 0, j = src.length - 1; i < src.length; i++, j--) {
+        dst[i] = src[j];
+      }
+    }
+    return reversed;
+  }
+
+  public computeWaveformPeaks(buffer: AudioBuffer, buckets: number = 84): number[] {
+    const channel = buffer.getChannelData(0);
+    const total = channel.length;
+    if (total === 0) return new Array(buckets).fill(0.1);
+    const step = Math.max(1, Math.floor(total / buckets));
+    const peaks: number[] = [];
+    let maxPeak = 0.001;
+
+    for (let i = 0; i < buckets; i++) {
+      const start = i * step;
+      const end = Math.min(total, start + step);
+      let peak = 0;
+      const stride = Math.max(1, Math.floor((end - start) / 64));
+      for (let j = start; j < end; j += stride) {
+        const abs = Math.abs(channel[j]);
+        if (abs > peak) peak = abs;
+      }
+      peaks.push(peak);
+      if (peak > maxPeak) maxPeak = peak;
+    }
+
+    return peaks.map((p) => Math.max(0.06, Math.min(1, p / maxPeak)));
+  }
+
+  public playMetronomeClick(accent: boolean = false) {
+    try {
+      const ctx = this.getContext();
+      if (ctx.state === "suspended") {
+        ctx.resume();
+      }
+      const now = ctx.currentTime;
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = "triangle";
+      osc.frequency.setValueAtTime(accent ? 1320 : 880, now);
+      gain.gain.setValueAtTime(accent ? 0.28 : 0.16, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.055);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now);
+      osc.stop(now + 0.06);
+    } catch {
+      // ignore audio context init errors
+    }
   }
 
   // Generate high-quality procedural loops to avoid external asset dependency
@@ -259,6 +373,106 @@ export class AudioEngine {
 
         left[i] = sampleVal * fade;
         right[i] = sampleVal * fade;
+      }
+    } else if (type === "Lo-Fi Pad") {
+      // Warm atmospheric Major 7th chord pad for modern chill / lo-fi tracks
+      const freqs = [220.0, 277.18, 329.63, 415.30]; // A maj7
+      for (let i = 0; i < length; i++) {
+        const t = i / sampleRate;
+        const detune = Math.sin(2 * Math.PI * 0.35 * t) * 0.6;
+        let val = 0;
+        for (let fIdx = 0; fIdx < freqs.length; fIdx++) {
+          const f = freqs[fIdx] + detune * (fIdx % 2 === 0 ? 1 : -1);
+          val += Math.sin(2 * Math.PI * f * t) * (0.28 - fIdx * 0.03);
+        }
+        const vinylDust = (Math.random() - 0.5) * 0.008;
+        let fade = 1.0;
+        if (t < 0.6) fade = t / 0.6;
+        if (t > duration - 0.6) fade = (duration - t) / 0.6;
+        left[i] = (val * 0.45 + vinylDust) * fade;
+        right[i] = (val * 0.43 - vinylDust) * fade;
+      }
+    } else if (type === "Tanpura Drone") {
+      // Rich harmonic Sa-Pa-Sa-Sa tanpura pluck cycles
+      const cycleSec = 2.0;
+      const notes = [110.0, 164.81, 220.0, 220.0];
+      for (let i = 0; i < length; i++) {
+        const t = i / sampleRate;
+        const posInCycle = t % cycleSec;
+        let val = 0;
+        notes.forEach((f, idx) => {
+          const pluckOffset = idx * 0.45;
+          const dt = (posInCycle - pluckOffset + cycleSec) % cycleSec;
+          const env = Math.exp(-dt * 1.1) * (dt < 0.04 ? dt / 0.04 : 1);
+          const tone =
+            Math.sin(2 * Math.PI * f * t) * 0.55 +
+            Math.sin(2 * Math.PI * f * 2 * t) * 0.25 +
+            Math.sin(2 * Math.PI * f * 3 * t) * 0.14;
+          val += tone * env;
+        });
+        let fade = 1.0;
+        if (t < 0.4) fade = t / 0.4;
+        if (t > duration - 0.5) fade = (duration - t) / 0.5;
+        left[i] = val * 0.22 * fade;
+        right[i] = val * 0.21 * fade;
+      }
+    } else if (type === "Trap 808 Beat") {
+      const bpm = 120;
+      const stepLen = 60 / bpm / 4; // 16th note
+      for (let i = 0; i < length; i++) {
+        const t = i / sampleRate;
+        const step = Math.floor(t / stepLen) % 16;
+        const dt = t % stepLen;
+        let val = 0;
+        // 808 Kick on 0, 6, 10
+        if (step === 0 || step === 6 || step === 10) {
+          const kf = 58 * Math.exp(-dt * 6) + 28;
+          val += Math.sin(2 * Math.PI * kf * dt) * 0.55 * Math.exp(-dt * 4);
+        }
+        // Snare/Clap on 4 and 12
+        if (step === 4 || step === 12) {
+          val += Math.sin(2 * Math.PI * 190 * dt) * 0.22 * Math.exp(-dt * 18);
+          val += (Math.random() - 0.5) * 0.28 * Math.exp(-dt * 24);
+        }
+        // Crisp Hi-Hat every 2nd 16th + roll on 15
+        if (step % 2 === 0 || step === 15) {
+          val += (Math.random() - 0.5) * 0.12 * Math.exp(-dt * 65);
+        }
+        let fade = 1.0;
+        if (t < 0.05) fade = t / 0.05;
+        if (t > duration - 0.15) fade = (duration - t) / 0.15;
+        left[i] = val * fade;
+        right[i] = val * fade;
+      }
+    } else if (type === "Guitar Chords" || type === "Piano Chords") {
+      // 4-bar uplifting progression (Am - F - C - G)
+      const chords = [
+        [220.0, 261.63, 329.63],
+        [174.61, 220.0, 261.63],
+        [261.63, 329.63, 392.0],
+        [196.0, 246.94, 293.66],
+      ];
+      const barLen = 2.0;
+      const isGuitar = type === "Guitar Chords";
+      for (let i = 0; i < length; i++) {
+        const t = i / sampleRate;
+        const bar = Math.floor(t / barLen) % 4;
+        const dt = t % barLen;
+        const chord = chords[bar];
+        let val = 0;
+        chord.forEach((f, idx) => {
+          const strumDelay = isGuitar ? idx * 0.025 : 0;
+          const noteT = Math.max(0, dt - strumDelay);
+          if (dt >= strumDelay) {
+            const env = Math.exp(-noteT * (isGuitar ? 2.1 : 1.4)) * (noteT < 0.015 ? noteT / 0.015 : 1);
+            val += (Math.sin(2 * Math.PI * f * t) + 0.35 * Math.sin(2 * Math.PI * f * 2 * t)) * env;
+          }
+        });
+        let fade = 1.0;
+        if (t < 0.05) fade = t / 0.05;
+        if (t > duration - 0.3) fade = (duration - t) / 0.3;
+        left[i] = val * 0.18 * fade;
+        right[i] = val * 0.17 * fade;
       }
     } else {
       // Default: Pinkish acoustic sweeping noise pad
@@ -935,7 +1149,8 @@ export class AudioEngine {
     clipId: string,
     eq: EqualizerSettings,
     dyn: DynamicAudioSettings,
-    voice?: VoiceSettings
+    voice?: VoiceSettings,
+    mix?: { volume?: number; pan?: number; isAudible?: boolean; speed?: number; pitchCents?: number }
   ) {
     const activeInfo = this.activeSources.find((s) => s.id === clipId);
     if (!activeInfo) return;
@@ -944,6 +1159,20 @@ export class AudioEngine {
     const now = ctx.currentTime;
     const safeDb = (g: number) => Math.max(-12, Math.min(12, g));
     const gainToDb = (mult: number) => 20 * Math.log10(Math.max(0.01, mult));
+
+    if (mix) {
+      const targetVol = mix.isAudible === false ? 0 : Math.max(0, Math.min(1.5, mix.volume ?? 1.0));
+      activeInfo.gainNode.gain.setTargetAtTime(targetVol, now, 0.02);
+      if (activeInfo.panNode && typeof mix.pan === "number") {
+        activeInfo.panNode.pan.setTargetAtTime(Math.max(-1, Math.min(1, mix.pan)), now, 0.02);
+      }
+      if (typeof mix.speed === "number") {
+        activeInfo.source.playbackRate.setTargetAtTime(Math.max(0.25, Math.min(4, mix.speed)), now, 0.02);
+      }
+      if (typeof mix.pitchCents === "number") {
+        activeInfo.source.detune.setTargetAtTime(Math.max(-1200, Math.min(1200, mix.pitchCents)), now, 0.02);
+      }
+    }
 
     if (activeInfo.eqFilters && activeInfo.eqFilters.length === 5) {
       if (eq.isEnabled) {
@@ -985,22 +1214,11 @@ export class AudioEngine {
 
   // Set up the simple, hardware-friendly master output stream routing
   public initializeRouteNodes(
-    eqSettings: EqualizerSettings,
-    dynamicAudioSettings: DynamicAudioSettings
+    _eqSettings: EqualizerSettings,
+    _dynamicAudioSettings: DynamicAudioSettings
   ) {
     const ctx = this.getContext();
-
-    if (!this.masterGain) {
-      this.masterGain = ctx.createGain();
-      this.masterGain.gain.setValueAtTime(1.0, ctx.currentTime);
-
-      this.analyserNode = ctx.createAnalyser();
-      this.analyserNode.fftSize = 128;
-
-      // Clean master path: masterGain directly enters analyser then destination
-      this.masterGain.connect(this.analyserNode);
-      this.analyserNode.connect(ctx.destination);
-    }
+    this.ensureMasterBus(ctx);
   }
 
   // Backwards compatibility method for simple direct update
@@ -1018,13 +1236,13 @@ export class AudioEngine {
     eqSettings: EqualizerSettings,
     dynamicAudioSettings: DynamicAudioSettings,
     arg4: VoiceSettings | ((currentTime: number) => void),
-    arg5?: () => void,
+    arg5?: ((currentTime: number) => void) | (() => void),
     arg6?: number | (() => void),
-    arg7?: number
+    arg7?: number,
+    loopPlayback: boolean = false
   ) {
     this.stopPlayingTimeline();
-    
-    // Parse overloaded arguments to support both 3-arguments callbacks style and new 4-arguments VoiceSettings style
+
     let voiceSettings: VoiceSettings | undefined = undefined;
     let onProgress: (currentTime: number) => void;
     let onEnded: () => void;
@@ -1033,7 +1251,7 @@ export class AudioEngine {
     if (typeof arg4 === "function") {
       onProgress = arg4;
       onEnded = arg5 as () => void;
-      startPos = (typeof arg6 === "number" ? arg6 : 0);
+      startPos = typeof arg6 === "number" ? arg6 : 0;
     } else {
       voiceSettings = arg4;
       onProgress = arg5 as (currentTime: number) => void;
@@ -1049,22 +1267,29 @@ export class AudioEngine {
     this.initializeRouteNodes(eqSettings, dynamicAudioSettings);
 
     const timelineLen = this.getTimelineLength(clips);
-    if (startPos >= timelineLen) {
+    if (timelineLen <= 0) {
       onEnded();
       return;
+    }
+    if (startPos >= timelineLen) {
+      if (loopPlayback) startPos = 0;
+      else {
+        onEnded();
+        return;
+      }
     }
 
     this.isCurrentlyPlayingTimeline = true;
     this.timelineStartTime = ctx.currentTime - startPos;
     this.timelinePauseOffset = startPos;
 
+    const hasSolo = clips.some((c) => c.solo);
+
     clips.forEach((clip) => {
-      // Calculate start and end offsets relative to current timeline playhead index
       const clipStartOnTimeline = clip.startOffset;
       const clipDurationOnTimeline = clip.durationInCut / clip.speed;
       const clipEndOnTimeline = clipStartOnTimeline + clipDurationOnTimeline;
 
-      // Skip clips that have fully played prior to current playhead
       if (clipEndOnTimeline <= startPos) {
         return;
       }
@@ -1072,15 +1297,50 @@ export class AudioEngine {
       const source = ctx.createBufferSource();
       source.buffer = clip.buffer;
       source.playbackRate.value = clip.speed;
+      if (typeof clip.pitchCents === "number" && clip.pitchCents !== 0) {
+        source.detune.value = clip.pitchCents;
+      }
+
+      const isAudible = hasSolo ? Boolean(clip.solo && !clip.muted) : !clip.muted;
+      const clipVol = isAudible ? Math.max(0, Math.min(1.5, clip.volume ?? 1.0)) : 0;
 
       const trackGain = ctx.createGain();
-      trackGain.gain.setValueAtTime(1.0, ctx.currentTime);
+      const panNode = ctx.createStereoPanner();
+      panNode.pan.setValueAtTime(Math.max(-1, Math.min(1, clip.pan ?? 0)), ctx.currentTime);
 
-      // Resolve specific clip settings, fell back to defaults if not added yet
+      // Calculate where inside clip to start playing based on current playing offset
+      let delayToPlay = 0; // seconds from now to call start()
+      let startOffsetInClip = clip.startInCut; // offset inside actual clip sample array
+
+      if (clipStartOnTimeline >= startPos) {
+        delayToPlay = clipStartOnTimeline - startPos;
+      } else {
+        const elapsedInsideClipOnTimeline = startPos - clipStartOnTimeline;
+        startOffsetInClip += elapsedInsideClipOnTimeline * clip.speed;
+      }
+
+      const absStart = ctx.currentTime + delayToPlay;
+      const fadeIn = Math.min(clip.fadeIn || 0, clipDurationOnTimeline * 0.45);
+      const fadeOut = Math.min(clip.fadeOut || 0, clipDurationOnTimeline * 0.45);
+      const absEnd = ctx.currentTime + Math.max(0.01, clipEndOnTimeline - Math.max(startPos, clipStartOnTimeline));
+
+      if (fadeIn > 0 && clipStartOnTimeline >= startPos) {
+        trackGain.gain.setValueAtTime(0.0001, absStart);
+        trackGain.gain.linearRampToValueAtTime(clipVol, absStart + fadeIn);
+      } else {
+        trackGain.gain.setValueAtTime(clipVol, ctx.currentTime);
+      }
+      if (fadeOut > 0 && absEnd - fadeOut > absStart) {
+        trackGain.gain.setValueAtTime(clipVol, absEnd - fadeOut);
+        trackGain.gain.linearRampToValueAtTime(0.0001, absEnd);
+      }
+
+      // Resolve specific clip settings, fall back to defaults if not added yet
       const eq = clip.equalizer || eqSettings;
       const dyn = clip.dynamicAudio || dynamicAudioSettings;
       const voice = clip.voiceSettings || voiceSettings;
 
+      panNode.connect(this.masterGain!);
       // Build chain and get processing nodes with voice settings
       const nodes = this.buildClipAudioChain(source, trackGain, eq, dyn, voice || {
         isEnabled: false,
@@ -1089,38 +1349,51 @@ export class AudioEngine {
         echoLevel: 0,
         noiseCancellation: false,
         vocalEnhancement: false
-      }, this.masterGain!);
+      }, panNode);
 
-      // Calculate where inside clip to start playing based on current playing offset
-      let delayToPlay = 0; // seconds from now to call start()
-      let startOffsetInClip = clip.startInCut; // offset inside actual clip sample array
-
-      if (clipStartOnTimeline >= startPos) {
-        // Future clip - schedule it
-        delayToPlay = clipStartOnTimeline - startPos;
-      } else {
-        // Active clip - slice it mid-way
-        const elapsedInsideClipOnTimeline = startPos - clipStartOnTimeline;
-        startOffsetInClip += elapsedInsideClipOnTimeline * clip.speed;
+      const remainingBufferDur = remainingDurationInCut(clip, startOffsetInClip);
+      if (remainingBufferDur > 0.001) {
+        source.start(absStart, startOffsetInClip, remainingBufferDur);
       }
-
-      source.start(ctx.currentTime + delayToPlay, startOffsetInClip, remainingDurationInCut(clip, startOffsetInClip));
 
       this.activeSources.push({
         id: clip.id,
         source,
         gainNode: trackGain,
+        panNode,
         ...nodes
       });
     });
 
-    const checkInterval = 100; // ms
+    const checkInterval = 50; // ms for smooth responsive needle & loop wrap
     this.timelineTimer = setInterval(() => {
       const currentPos = ctx.currentTime - this.timelineStartTime;
-      onProgress(currentPos);
-      if (currentPos >= timelineLen + 0.2) {
-        this.stopPlayingTimeline();
-        onEnded();
+      if (currentPos >= timelineLen) {
+        if (loopPlayback) {
+          this.playTimeline(
+            clips,
+            eqSettings,
+            dynamicAudioSettings,
+            voiceSettings || {
+              isEnabled: false,
+              filterType: "neutral",
+              reverbAmount: 0,
+              echoLevel: 0,
+              noiseCancellation: false,
+              vocalEnhancement: false,
+            },
+            onProgress,
+            onEnded,
+            0,
+            true
+          );
+          onProgress(0);
+        } else {
+          this.stopPlayingTimeline();
+          onEnded();
+        }
+      } else {
+        onProgress(currentPos);
       }
     }, checkInterval);
   }
@@ -1191,19 +1464,54 @@ export class AudioEngine {
     const OfflineCtxClass = window.OfflineAudioContext || window.webkitOfflineAudioContext;
     const offlineCtx = new OfflineCtxClass(2, sampleRate * totalDuration, sampleRate);
 
-    // Offline equivalent of master output node
+    // Offline equivalent of master output node + mastering limiter
     const offlineMasterGain = offlineCtx.createGain();
-    offlineMasterGain.gain.setValueAtTime(1.0, 0);
-    offlineMasterGain.connect(offlineCtx.destination);
+    offlineMasterGain.gain.setValueAtTime(this.masterVolumeValue, 0);
+
+    const offlineLimiter = offlineCtx.createDynamicsCompressor();
+    offlineLimiter.threshold.setValueAtTime(-1.5, 0);
+    offlineLimiter.knee.setValueAtTime(6, 0);
+    offlineLimiter.ratio.setValueAtTime(12, 0);
+    offlineLimiter.attack.setValueAtTime(0.003, 0);
+    offlineLimiter.release.setValueAtTime(0.15, 0);
+
+    offlineMasterGain.connect(offlineLimiter);
+    offlineLimiter.connect(offlineCtx.destination);
+
+    const hasSolo = clips.some((c) => c.solo);
 
     // Render each clip with its individual processing pipeline to the offline context
     clips.forEach((clip) => {
+      const isAudible = hasSolo ? Boolean(clip.solo && !clip.muted) : !clip.muted;
+      if (!isAudible) return;
+
       const source = offlineCtx.createBufferSource();
       source.buffer = clip.buffer;
       source.playbackRate.setValueAtTime(clip.speed, 0);
+      if (typeof clip.pitchCents === "number" && clip.pitchCents !== 0) {
+        source.detune.setValueAtTime(clip.pitchCents, 0);
+      }
+
+      const clipVol = Math.max(0, Math.min(1.5, clip.volume ?? 1.0));
+      const clipOutDur = clip.durationInCut / clip.speed;
+      const fadeIn = Math.min(clip.fadeIn || 0, clipOutDur * 0.45);
+      const fadeOut = Math.min(clip.fadeOut || 0, clipOutDur * 0.45);
 
       const trackGain = offlineCtx.createGain();
-      trackGain.gain.setValueAtTime(1.0, 0);
+      if (fadeIn > 0) {
+        trackGain.gain.setValueAtTime(0.0001, clip.startOffset);
+        trackGain.gain.linearRampToValueAtTime(clipVol, clip.startOffset + fadeIn);
+      } else {
+        trackGain.gain.setValueAtTime(clipVol, 0);
+      }
+      if (fadeOut > 0 && clipOutDur - fadeOut > fadeIn) {
+        trackGain.gain.setValueAtTime(clipVol, clip.startOffset + clipOutDur - fadeOut);
+        trackGain.gain.linearRampToValueAtTime(0.0001, clip.startOffset + clipOutDur);
+      }
+
+      const panNode = offlineCtx.createStereoPanner();
+      panNode.pan.setValueAtTime(Math.max(-1, Math.min(1, clip.pan ?? 0)), 0);
+      panNode.connect(offlineMasterGain);
 
       // Resolve specific clip settings, fall back to defaults
       const eq = clip.equalizer || eqSettings;
@@ -1272,7 +1580,7 @@ export class AudioEngine {
 
       this.applyVoiceEffectsChain(offlineCtx, lastNode, processedVoiceOut, voice, 0);
 
-      processedVoiceOut.connect(offlineMasterGain);
+      processedVoiceOut.connect(panNode);
 
       // Haas surround delay path if activated
       if (eq.isEnabled && eq.isSurroundSound) {
@@ -1291,33 +1599,179 @@ export class AudioEngine {
         panner.connect(offlineMasterGain);
       }
 
-      // Start timing
+      // Start timing: duration is in source buffer seconds (playbackRate handles speed scaling)
       source.start(
         clip.startOffset,
         clip.startInCut,
-        clip.durationInCut / clip.speed
+        clip.durationInCut
       );
     });
 
     return await offlineCtx.startRendering();
   }
 
-  // WAV compilation with embedded ID3v2 container containing lyrics metadata, cover art and background wallpaper
+  public analyzeBufferStats(buffer: AudioBuffer): AudioBufferStats {
+    let peak = 0;
+    let sumSq = 0;
+    let totalSamples = 0;
+    for (let c = 0; c < buffer.numberOfChannels; c++) {
+      const data = buffer.getChannelData(c);
+      totalSamples += data.length;
+      for (let i = 0; i < data.length; i++) {
+        const v = Math.abs(data[i]);
+        if (v > peak) peak = v;
+        sumSq += data[i] * data[i];
+      }
+    }
+    const rms = totalSamples > 0 ? Math.sqrt(sumSq / totalSamples) : 0;
+    const toDb = (val: number) => (val <= 0.00001 ? -96 : Math.max(-96, 20 * Math.log10(val)));
+    return {
+      peakDb: Number(toDb(peak).toFixed(1)),
+      rmsDb: Number(toDb(rms).toFixed(1)),
+      peakLinear: peak,
+      duration: buffer.duration,
+      sampleRate: buffer.sampleRate,
+      channels: buffer.numberOfChannels,
+    };
+  }
+
+  public async applyMasteringOffline(
+    buffer: AudioBuffer,
+    options: MasteringOptions
+  ): Promise<AudioBuffer> {
+    const sampleRate = buffer.sampleRate;
+    const channels = buffer.numberOfChannels;
+    // @ts-ignore
+    const OfflineCtxClass = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+    const offlineCtx = new OfflineCtxClass(channels, buffer.length, sampleRate);
+
+    const source = offlineCtx.createBufferSource();
+    source.buffer = buffer;
+
+    // Optional Peak Normalization gain calculation (target -0.5 dBFS = 0.944)
+    let normMult = 1.0;
+    if (options.normalize) {
+      const stats = this.analyzeBufferStats(buffer);
+      if (stats.peakLinear > 0.001) {
+        normMult = Math.min(4.0, 0.944 / stats.peakLinear);
+      }
+    }
+
+    const inputGain = offlineCtx.createGain();
+    inputGain.gain.setValueAtTime(normMult * Math.max(0.5, Math.min(1.5, options.outputGain)), 0);
+
+    let lastNode: AudioNode = inputGain;
+    source.connect(inputGain);
+
+    // Preset Mastering EQ Curve
+    if (options.preset === "warm_vinyl") {
+      const lowWarm = offlineCtx.createBiquadFilter();
+      lowWarm.type = "lowshelf";
+      lowWarm.frequency.setValueAtTime(160, 0);
+      lowWarm.gain.setValueAtTime(2.5, 0);
+      const airRoll = offlineCtx.createBiquadFilter();
+      airRoll.type = "lowpass";
+      airRoll.frequency.setValueAtTime(13500, 0);
+      lastNode.connect(lowWarm);
+      lowWarm.connect(airRoll);
+      lastNode = airRoll;
+    } else if (options.preset === "club_punch") {
+      const subBoost = offlineCtx.createBiquadFilter();
+      subBoost.type = "lowshelf";
+      subBoost.frequency.setValueAtTime(95, 0);
+      subBoost.gain.setValueAtTime(4.0, 0);
+      const midScoop = offlineCtx.createBiquadFilter();
+      midScoop.type = "peaking";
+      midScoop.frequency.setValueAtTime(650, 0);
+      midScoop.Q.setValueAtTime(1.0, 0);
+      midScoop.gain.setValueAtTime(-1.5, 0);
+      const crispAir = offlineCtx.createBiquadFilter();
+      crispAir.type = "highshelf";
+      crispAir.frequency.setValueAtTime(8500, 0);
+      crispAir.gain.setValueAtTime(3.5, 0);
+      lastNode.connect(subBoost);
+      subBoost.connect(midScoop);
+      midScoop.connect(crispAir);
+      lastNode = crispAir;
+    } else if (options.preset === "broadcast") {
+      const rumbleCut = offlineCtx.createBiquadFilter();
+      rumbleCut.type = "highpass";
+      rumbleCut.frequency.setValueAtTime(35, 0);
+      const vocalPres = offlineCtx.createBiquadFilter();
+      vocalPres.type = "peaking";
+      vocalPres.frequency.setValueAtTime(3200, 0);
+      vocalPres.Q.setValueAtTime(0.9, 0);
+      vocalPres.gain.setValueAtTime(2.5, 0);
+      lastNode.connect(rumbleCut);
+      rumbleCut.connect(vocalPres);
+      lastNode = vocalPres;
+    } else if (options.preset === "acoustic_air") {
+      const body = offlineCtx.createBiquadFilter();
+      body.type = "peaking";
+      body.frequency.setValueAtTime(240, 0);
+      body.Q.setValueAtTime(0.8, 0);
+      body.gain.setValueAtTime(1.5, 0);
+      const shimmer = offlineCtx.createBiquadFilter();
+      shimmer.type = "highshelf";
+      shimmer.frequency.setValueAtTime(6000, 0);
+      shimmer.gain.setValueAtTime(3.0, 0);
+      lastNode.connect(body);
+      body.connect(shimmer);
+      lastNode = shimmer;
+    }
+
+    // Final Mastering Brickwall-style Soft Limiter
+    const limiter = offlineCtx.createDynamicsCompressor();
+    limiter.threshold.setValueAtTime(options.preset === "broadcast" ? -6.0 : -1.8, 0);
+    limiter.knee.setValueAtTime(4, 0);
+    limiter.ratio.setValueAtTime(16, 0);
+    limiter.attack.setValueAtTime(0.002, 0);
+    limiter.release.setValueAtTime(0.12, 0);
+
+    lastNode.connect(limiter);
+    limiter.connect(offlineCtx.destination);
+
+    source.start(0);
+    const rendered = await offlineCtx.startRendering();
+
+    // True-peak safety ceiling at -0.3 dBFS (0.966) so mastered output never clips above 0 dBFS
+    let maxAbs = 0;
+    for (let c = 0; c < rendered.numberOfChannels; c++) {
+      const ch = rendered.getChannelData(c);
+      for (let i = 0; i < ch.length; i++) {
+        const a = Math.abs(ch[i]);
+        if (a > maxAbs) maxAbs = a;
+      }
+    }
+    if (maxAbs > 0.966) {
+      const scale = 0.966 / maxAbs;
+      for (let c = 0; c < rendered.numberOfChannels; c++) {
+        const ch = rendered.getChannelData(c);
+        for (let i = 0; i < ch.length; i++) {
+          ch[i] *= scale;
+        }
+      }
+    }
+
+    return rendered;
+  }
+
+  // Standard 100% RIFF-compliant WAV compilation with embedded ID3v2.3 metadata (TIT2, TPE1, USLT, APIC)
   public encodeWavWithID3Lyrics(
     buffer: AudioBuffer,
     title: string,
     lyrics: string,
     coverDataUrl?: string,
-    wallpaperDataUrl?: string
+    artistName?: string
   ): Blob {
     const numOfChan = buffer.numberOfChannels;
     const sampleRate = buffer.sampleRate;
     const format = 1; // Uncompressed integer PCM
     const bitDepth = 16;
-    
+
     // Step 1: Pack 16-bit audio data
     const resultChannelData = [];
-    let samplesLength = buffer.length;
+    const samplesLength = buffer.length;
     for (let c = 0; c < numOfChan; c++) {
       resultChannelData.push(buffer.getChannelData(c));
     }
@@ -1329,7 +1783,6 @@ export class AudioEngine {
     for (let i = 0; i < samplesLength; i++) {
       for (let c = 0; c < numOfChan; c++) {
         let sample = resultChannelData[c][i];
-        // clip amplitude safely
         sample = Math.max(-1.0, Math.min(1.0, sample));
         const intSample = sample < 0 ? sample * 0x8000 : sample * 0x7fff;
         dataView.setInt16(offset, intSample, true);
@@ -1337,98 +1790,75 @@ export class AudioEngine {
       }
     }
 
-    // Step 2: Build standard ID3v2.3 tag containing lyrics (USLT) and Title (TIT2) in UTF-16 with BOM for 100% Android player support of all languages
-    const titleBytes = stringToUtf16BEWithBOM(title);
-    const lyricsBytes = stringToUtf16BEWithBOM(lyrics);
+    // Step 2: Build ID3v2.3 frames (TIT2 Title, TPE1 Artist, USLT Lyrics, APIC Cover Art)
+    const buildTextFrame = (frameId: string, value: string): Uint8Array => {
+      const txtBytes = stringToUtf16BEWithBOM(value);
+      const contentSize = 1 + txtBytes.length;
+      const frame = new Uint8Array(10 + contentSize);
+      writeStringToBytes(frame, 0, frameId);
+      writeUint32BE(frame, 4, contentSize);
+      frame[10] = 0x01; // UTF-16 with BOM
+      frame.set(txtBytes, 11);
+      return frame;
+    };
 
-    // Frame TIT2 Frame: Frame ID (4B), Size (4B), Flags (2B), Text Encoding (1B, 1=UTF-16), String Bytes
-    const tit2FrameHeaderSize = 10;
-    const tit2ContentSize = 1 + titleBytes.length; // encoding byte + string length
-    const tit2FrameBytes = new Uint8Array(tit2FrameHeaderSize + tit2ContentSize);
-    // Write frame ID "TIT2"
-    writeStringToBytes(tit2FrameBytes, 0, "TIT2");
-    // Write size (excluding header)
-    writeUint32BE(tit2FrameBytes, 4, tit2ContentSize);
-    // Flags: 00 00
-    tit2FrameBytes[8] = 0x00;
-    tit2FrameBytes[9] = 0x00;
-    tit2FrameBytes[10] = 0x01; // UTF-16 with BOM
-    tit2FrameBytes.set(titleBytes, 11);
+    const tit2FrameBytes = buildTextFrame("TIT2", title || "Untitled");
+    const tpe1FrameBytes = buildTextFrame("TPE1", artistName || "Music & Song Studio");
 
-    // Frame USLT (Unsynchronized lyrics) Frame:
-    // ID (4B), Size (4B), Flags (2B), Text Encoding (1B, 1=UTF-16), Language (3B, 'eng'), Content Desc (2B Unicode double Null terminator), String Bytes
-    const usltFrameHeaderSize = 10;
-    const usltContentSize = 1 + 3 + 2 + lyricsBytes.length; // encoding + language + body null descriptor for UTF-16 (2B) + string length
-    const usltFrameBytes = new Uint8Array(usltFrameHeaderSize + usltContentSize);
+    const lyricsBytes = stringToUtf16BEWithBOM(lyrics || "");
+    const usltContentSize = 1 + 3 + 2 + lyricsBytes.length;
+    const usltFrameBytes = new Uint8Array(10 + usltContentSize);
     writeStringToBytes(usltFrameBytes, 0, "USLT");
     writeUint32BE(usltFrameBytes, 4, usltContentSize);
-    usltFrameBytes[8] = 0x00;
-    usltFrameBytes[9] = 0x00;
-    usltFrameBytes[10] = 0x01; // UTF-16 with BOM
-    writeStringToBytes(usltFrameBytes, 11, "eng"); // standard language tag
-    usltFrameBytes[14] = 0x00; // empty descriptor null bytes for UTF-16
+    usltFrameBytes[10] = 0x01;
+    writeStringToBytes(usltFrameBytes, 11, "eng");
+    usltFrameBytes[14] = 0x00;
     usltFrameBytes[15] = 0x00;
     usltFrameBytes.set(lyricsBytes, 16);
 
-    // Build lists of frames to combine
-    const framesToCombine: Uint8Array[] = [tit2FrameBytes, usltFrameBytes];
+    const framesToCombine: Uint8Array[] = [tit2FrameBytes, tpe1FrameBytes, usltFrameBytes];
 
     if (coverDataUrl) {
       const coverFrame = buildApicFrame(coverDataUrl, 0x03, "Front Cover");
-      if (coverFrame) {
-        framesToCombine.push(coverFrame);
-      }
+      if (coverFrame) framesToCombine.push(coverFrame);
     }
 
-    if (wallpaperDataUrl) {
-      const wallpaperFrame = buildApicFrame(wallpaperDataUrl, 0x04, "Wallpaper Background");
-      if (wallpaperFrame) {
-        framesToCombine.push(wallpaperFrame);
-      }
-    }
-
-    // Sum up tag sizes
     let totalTagFramesSize = 0;
-    for (const frame of framesToCombine) {
-      totalTagFramesSize += frame.length;
-    }
+    for (const frame of framesToCombine) totalTagFramesSize += frame.length;
 
-    const id3HeaderSize = 10;
-    const id3TagBytes = new Uint8Array(id3HeaderSize + totalTagFramesSize);
-    
-    // ID3 Header: "ID3" (3B), Major Version (1B, 3), Micro Version (1B, 0), Flags (1B, 0), Size (4B Synchsafe)
+    const id3TagBytes = new Uint8Array(10 + totalTagFramesSize);
     writeStringToBytes(id3TagBytes, 0, "ID3");
-    id3TagBytes[3] = 0x03; // ID3v2.3
-    id3TagBytes[4] = 0x00;
-    id3TagBytes[5] = 0x00; // Flags
+    id3TagBytes[3] = 0x03;
     writeSynchsafeUInt32(id3TagBytes, 6, totalTagFramesSize);
 
-    // Copy frames to main ID3 container
-    let offsetInTag = id3HeaderSize;
+    let offsetInTag = 10;
     for (const frame of framesToCombine) {
       id3TagBytes.set(frame, offsetInTag);
       offsetInTag += frame.length;
     }
 
-    // Step 3: Build RIFF WAV byte format with subchunks: "fmt ", "ID3 " (containing ID3v2 tags), and "data" (audio samples)
-    const id3PaddingLength = id3TagBytes.length % 2; // RIFF chunks must be 2-byte aligned
+    // Step 3: Build valid RIFF WAV container starting at byte 0 with "RIFF" -> "WAVE" -> "fmt " -> "ID3 " -> "data"
+    const id3PaddingLength = id3TagBytes.length % 2;
     const id3ChunkHeaderSize = 8;
     const dataChunkHeaderSize = 8;
-    const riffHeaderAndFmtChunkSize = 36; // RIFF + WAVE + fmt header/body = 12 + 24 = 36
+    const riffHeaderAndFmtChunkSize = 36;
 
-    // Total file size after "RIFF" (4 bytes) and FileSize (4 bytes):
-    // "WAVE" (4) + "fmt " chunk (8 + 16 = 24) + "ID3 " chunk (8 + id3TagBytes.length + id3PaddingLength) + "data" chunk (8 + dataBuffer.byteLength)
-    const totalRiffLength = 4 + 24 + id3ChunkHeaderSize + id3TagBytes.length + id3PaddingLength + dataChunkHeaderSize + dataBuffer.byteLength;
+    const totalRiffLength =
+      4 +
+      24 +
+      id3ChunkHeaderSize +
+      id3TagBytes.length +
+      id3PaddingLength +
+      dataChunkHeaderSize +
+      dataBuffer.byteLength;
 
     const wavHeaderBuffer = new ArrayBuffer(riffHeaderAndFmtChunkSize + id3ChunkHeaderSize);
     const wavView = new DataView(wavHeaderBuffer);
 
-    // 1. RIFF Header
     writeStringToDataView(wavView, 0, "RIFF");
-    wavView.setUint32(4, totalRiffLength, true); // Total length after 'RIFF'
+    wavView.setUint32(4, totalRiffLength, true);
     writeStringToDataView(wavView, 8, "WAVE");
 
-    // 2. fmt Subchunk
     writeStringToDataView(wavView, 12, "fmt ");
     wavView.setUint32(16, 16, true);
     wavView.setUint16(20, format, true);
@@ -1438,28 +1868,16 @@ export class AudioEngine {
     wavView.setUint16(32, numOfChan * (bitDepth / 8), true);
     wavView.setUint16(34, bitDepth, true);
 
-    // 3. ID3 Subchunk Header (RIFF spec expects uppercase "ID3 ")
-    writeStringToDataView(wavView, 36, "ID3 "); 
-    wavView.setUint32(40, id3TagBytes.length, true); // size of ID3 content
+    writeStringToDataView(wavView, 36, "ID3 ");
+    wavView.setUint32(40, id3TagBytes.length, true);
 
     const dataChunkHeaderBuffer = new ArrayBuffer(dataChunkHeaderSize);
     const dataChunkHeaderView = new DataView(dataChunkHeaderBuffer);
     writeStringToDataView(dataChunkHeaderView, 0, "data");
     dataChunkHeaderView.setUint32(4, dataBuffer.byteLength, true);
 
-    // Prepend id3TagBytes at byte 0 of the final blob parts, and also embed it as a WAV subchunk.
-    // This allows player clients checking index 0 (like Pulsar, Musicolet, BlackPlayer, ExoPlayer)
-    // to discover and load it immediately, while keeping container-based audio tools working!
-    const parts: (ArrayBuffer | Uint8Array)[] = [
-      id3TagBytes,      // PREPENDED ID3v2 CONTAINER (Byte 0, absolute best for Android players!)
-      wavHeaderBuffer,  // Standard WAV header
-      id3TagBytes       // Embedded subchunk (for strict WAV/RIFF compliance)
-    ];
-
-    if (id3PaddingLength > 0) {
-      parts.push(new Uint8Array(1)); // 0x00 padding byte to keep 16-bit alignment
-    }
-
+    const parts: (ArrayBuffer | Uint8Array)[] = [wavHeaderBuffer, id3TagBytes];
+    if (id3PaddingLength > 0) parts.push(new Uint8Array(1));
     parts.push(dataChunkHeaderBuffer);
     parts.push(dataBuffer);
 
@@ -1545,10 +1963,10 @@ function buildApicFrame(imageDataUrl: string, picType: number, description: stri
   return apicFrameBytes;
 }
 
-// Math/duration helpers
+// Math/duration helpers (all offsets in source buffer seconds)
 function remainingDurationInCut(clip: AudioClip, currentOffset: number): number {
-  const elapsedInsideBuffer = currentOffset - clip.startInCut;
-  const remainingInClip = clip.durationInCut - (elapsedInsideBuffer / clip.speed);
+  const elapsedInsideBuffer = Math.max(0, currentOffset - clip.startInCut);
+  const remainingInClip = clip.durationInCut - elapsedInsideBuffer;
   return Math.max(0, remainingInClip);
 }
 
