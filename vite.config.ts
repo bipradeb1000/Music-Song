@@ -5,29 +5,35 @@ import {defineConfig} from 'vite';
 import {VitePWA} from 'vite-plugin-pwa';
 
 export default defineConfig(() => {
+  const disableHmr = process.env.DISABLE_HMR === 'true';
+
   return {
     plugins: [
-      {
-        name: 'disable-vite-hmr-ws',
-        enforce: 'pre',
-        transform(code, id) {
-          if (id.includes('vite/dist/client/client.mjs')) {
-            return code
-              .replace(
-                'const socket = options.createConnection();',
-                'return; const socket = options.createConnection();',
-              )
-              .replace(
-                'reject(new Error("WebSocket closed without opened."))',
-                'resolve()',
-              )
-              .replace(
-                'ws.send(JSON.stringify(data));',
-                'if (ws && ws.readyState === ws.OPEN) ws.send(JSON.stringify(data));',
-              );
-          }
-        },
-      },
+      ...(disableHmr
+        ? [
+            {
+              name: 'disable-vite-hmr-ws',
+              enforce: 'pre' as const,
+              transform(code: string, id: string) {
+                if (id.includes('vite/dist/client/client.mjs')) {
+                  return code
+                    .replace(
+                      'const socket = options.createConnection();',
+                      'return; const socket = options.createConnection();',
+                    )
+                    .replace(
+                      'reject(new Error("WebSocket closed without opened."))',
+                      'resolve()',
+                    )
+                    .replace(
+                      'ws.send(JSON.stringify(data));',
+                      'if (ws && ws.readyState === ws.OPEN) ws.send(JSON.stringify(data));',
+                    );
+                }
+              },
+            },
+          ]
+        : []),
       react(),
       tailwindcss(),
       VitePWA({
@@ -44,9 +50,9 @@ export default defineConfig(() => {
         manifest: {
           id: '/',
           name: 'MUSIC & SONG EDITOR',
-          short_name: 'MusicEditor',
+          short_name: 'MUSIC & SONG EDITOR',
           description:
-            'An elegant mobile-first web app to edit, split, and equalize music tracks, with integrated track lyrics formatting and metadata embedding.',
+            'A professional multi-track web DAW to record, compose, equalize, and master music with 52+ virtual instruments and embedded ID3 lyrics.',
           theme_color: '#020617',
           background_color: '#020617',
           display: 'standalone',
@@ -107,23 +113,19 @@ export default defineConfig(() => {
           ],
         },
         devOptions: {
-          enabled: true,
-          type: 'classic',
-          suppressWarnings: true,
+          enabled: false,
         },
       }),
     ],
     resolve: {
       alias: {
-        '@': path.resolve(__dirname, '.'),
+        '@': path.resolve(__dirname, 'src'),
       },
     },
     server: {
       // HMR is disabled in AI Studio via DISABLE_HMR env var.
-      // Do not modify—file watching is disabled to prevent flickering during agent edits.
-      hmr: process.env.DISABLE_HMR !== 'true',
-      // Disable file watching when DISABLE_HMR is true to save CPU during agent edits.
-      watch: process.env.DISABLE_HMR === 'true' ? null : {},
+      hmr: !disableHmr,
+      watch: disableHmr ? null : {},
     },
   };
 });

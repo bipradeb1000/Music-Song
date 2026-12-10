@@ -8,46 +8,70 @@ dotenv.config();
 
 const app = express();
 const httpServer = http.createServer(app);
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
+const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-3.6-flash";
 
 // Lazy initialized Gemini client for absolute safety during app boot
-let aiClient: any = null;
+let aiClient: GoogleGenAI | null = null;
 
-function getGeminiClient() {
-  if (!aiClient) {
-    const key = process.env.GEMINI_API_KEY;
-    if (!key) {
-      throw new Error("GEMINI_API_KEY is missing. Please add it to your environment secrets.");
-    }
-    aiClient = new GoogleGenAI({
-      apiKey: key,
-      httpOptions: {
-        headers: {
-          "User-Agent": "aistudio-build",
-        },
-      },
-    });
+function getGeminiClient(): GoogleGenAI | null {
+  if (aiClient) return aiClient;
+  const key = process.env.GEMINI_API_KEY?.trim();
+  if (!key || key === "MY_GEMINI_API_KEY") {
+    return null;
   }
+  aiClient = new GoogleGenAI({
+    apiKey: key,
+    httpOptions: {
+      headers: {
+        "User-Agent": "music-song-studio",
+      },
+    },
+  });
   return aiClient;
 }
 
-app.use(express.json());
+app.use(express.json({ limit: "1mb" }));
 
-// API route for lyrics generation using server-side Gemini 3.5 Flash
+// Health and capability status endpoint
+app.get("/api/health", (_req, res) => {
+  res.json({
+    ok: true,
+    aiConfigured: Boolean(getGeminiClient()),
+    model: GEMINI_MODEL,
+  });
+});
+
+// API route for lyrics generation using server-side Gemini Flash
 app.post("/api/lyrics/generate", async (req, res) => {
   try {
-    const { songTitle, language, mood, instruments } = req.body;
-    
-    const client = getGeminiClient();
-    const response = await client.models.generateContent({
-      model: "gemini-3.5-flash",
-      contents: `Write professional, creative, and evocative song lyrics for a song that the user is currently finalizing in their digital music studio based on these parameters:
-- Song Title: "${songTitle || "Untitled Melody"}"
-- Language & Aesthetic: ${language || "English"}
-- Lyric Vibe/Mood: ${mood || "Ethereal & Melodic"}
-- Arranged Instruments: ${instruments && instruments.length > 0 ? instruments.join(", ") : "Indian Classical Instruments like Sitar, Bansuri, and Tabla"}
+    const { songTitle, language, mood, instruments } = req.body ?? {};
+    const safeTitle = typeof songTitle === "string" ? songTitle.slice(0, 120) : "Untitled Melody";
+    const safeLanguage = typeof language === "string" ? language.slice(0, 80) : "English";
+    const safeMood = typeof mood === "string" ? mood.slice(0, 80) : "Ethereal & Melodic";
+    const safeInstruments = Array.isArray(instruments)
+      ? instruments.filter((i): i is string => typeof i === "string").slice(0, 16)
+      : [];
 
-Please structure the output beautifully as standard lyric stanzas with bracketed labels:
+    const client = getGeminiClient();
+    if (!client) {
+      res.status(503).json({
+        code: "MISSING_API_KEY",
+        error:
+          "GEMINI_API_KEY is not configured on the server. Add it to .env or use the built-in Lyric Template Composer.",
+      });
+      return;
+    }
+
+    const response = await client.models.generateContent({
+      model: GEMINI_MODEL,
+      contents: `Write professional, creative, and evocative song lyrics for a song that the user is currently finalizing in their digital music studio based on these parameters:
+- Song Title: "${safeTitle}"
+- Language & Aesthetic: ${safeLanguage}
+- Lyric Vibe/Mood: ${safeMood}
+- Arranged Instruments: ${safeInstruments.length > 0 ? safeInstruments.join(", ") : "Acoustic & Classical Ensemble"}
+
+Please structure the output cleanly as standard lyric stanzas with bracketed labels:
 [Intro]
 [Verse 1]
 [Chorus]
@@ -56,14 +80,20 @@ Please structure the output beautifully as standard lyric stanzas with bracketed
 [Bridge]
 [Outro]
 
-Provide ONLY the raw lyrical text directly without any extra assistant preambles, introductory thoughts, conversational notes, or markdown backtick code blocks (like \`\`\` or similar).`,
+Provide ONLY the raw lyrical text directly without any extra assistant preambles, introductory thoughts, conversational notes, or markdown backtick code blocks.`,
     });
 
-    const generatedText = response.text || "";
-    res.json({ lyrics: generatedText.trim() });
-  } catch (error: any) {
+    const generatedText = (response.text || "").trim();
+    if (!generatedText) {
+      res.status(502).json({ error: "Gemini returned an empty response. Please try again." });
+      return;
+    }
+
+    res.json({ lyrics: generatedText });
+  } catch (error: unknown) {
+    const message = error instanceof Error ? error.message : "Failed to generate lyrics.";
     console.error("Lyrics generation failure:", error);
-    res.status(500).json({ error: error.message || "Failed to generate lyrics." });
+    res.status(500).json({ error: message });
   }
 });
 
@@ -74,9 +104,7 @@ async function setupServer() {
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
-        hmr: {
-          server: httpServer,
-        },
+        hmr: process.env.DISABLE_HMR === "true" ? false : { server: httpServer },
       },
       appType: "spa",
     });
@@ -84,13 +112,15 @@ async function setupServer() {
   } else {
     const distPath = path.join(process.cwd(), "dist");
     app.use(express.static(distPath));
-    app.get("*", (req, res) => {
+    app.get("*", (_req, res) => {
       res.sendFile(path.join(distPath, "index.html"));
     });
   }
 
   httpServer.listen(PORT, "0.0.0.0", () => {
-    console.log(`Server running at http://0.0.0.0:${PORT} in ${process.env.NODE_ENV || "development"} mode`);
+    console.log(
+      `Music & Song Studio running at http://localhost:${PORT} in ${process.env.NODE_ENV || "development"} mode`
+    );
   });
 }
 
