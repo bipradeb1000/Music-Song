@@ -1,16 +1,14 @@
-import React, { useRef, useState, useEffect } from "react";
-import { 
-  Play, 
-  Square, 
-  Scissors, 
-  Trash2, 
-  Plus, 
-  Sliders, 
-  Volume2, 
-  Activity, 
-  Music, 
-  Compass,
-  Upload, 
+import React, { useRef, useState, useEffect, useCallback } from "react";
+import {
+  Play,
+  Square,
+  Scissors,
+  Trash2,
+  Sliders,
+  Volume2,
+  Activity,
+  Music,
+  Upload,
   Maximize2,
   ListRestart,
   RotateCcw,
@@ -18,10 +16,17 @@ import {
   Redo2,
   Sparkles,
   Mic,
-  MicOff,
-  Clock
+  Clock,
+  Copy,
+  ZoomIn,
+  ZoomOut,
+  Wand2,
+  Disc3,
+  AlertCircle,
+  Repeat,
+  ArrowLeftRight,
 } from "lucide-react";
-import { AudioClip, EqualizerSettings, DynamicAudioSettings, VoiceSettings } from "../types";
+import { AudioClip, EqualizerSettings, DynamicAudioSettings, VoiceSettings, EQ_PRESETS } from "../types";
 import { AudioEngine } from "../utils/audioEngine";
 import { WaveformVisualizer } from "./WaveformVisualizer";
 import { CustomInstrumentsBoard } from "./CustomInstrumentsBoard";
@@ -45,6 +50,64 @@ interface EditorViewProps {
   commitInteractionSnapshot: () => void;
 }
 
+const TRACK_COLORS: Record<string, { bg: string; border: string; bar: string; badge: string }> = {
+  drone: {
+    bg: "bg-amber-500/20",
+    border: "border-amber-500/60",
+    bar: "bg-amber-400/75",
+    badge: "text-amber-300",
+  },
+  tabla: {
+    bg: "bg-orange-500/20",
+    border: "border-orange-500/60",
+    bar: "bg-orange-400/75",
+    badge: "text-orange-300",
+  },
+  dhol: {
+    bg: "bg-rose-500/20",
+    border: "border-rose-500/60",
+    bar: "bg-rose-400/75",
+    badge: "text-rose-300",
+  },
+  flute: {
+    bg: "bg-emerald-500/20",
+    border: "border-emerald-500/60",
+    bar: "bg-emerald-400/75",
+    badge: "text-emerald-300",
+  },
+  mic: {
+    bg: "bg-pink-500/20",
+    border: "border-pink-500/60",
+    bar: "bg-pink-400/80",
+    badge: "text-pink-300",
+  },
+  instrument: {
+    bg: "bg-violet-500/20",
+    border: "border-violet-500/60",
+    bar: "bg-violet-400/75",
+    badge: "text-violet-300",
+  },
+};
+
+function getTrackTheme(trackId: string, isSelected: boolean) {
+  if (isSelected) {
+    return {
+      bg: "bg-blue-600/30",
+      border: "border-blue-400 shadow-lg shadow-blue-950/60",
+      bar: "bg-sky-300/85",
+      badge: "text-blue-200",
+    };
+  }
+  return (
+    TRACK_COLORS[trackId] || {
+      bg: "bg-slate-800/85",
+      border: "border-slate-700 hover:border-slate-500",
+      bar: "bg-blue-400/60",
+      badge: "text-slate-300",
+    }
+  );
+}
+
 export const EditorView: React.FC<EditorViewProps> = ({
   engine,
   clips,
@@ -63,17 +126,62 @@ export const EditorView: React.FC<EditorViewProps> = ({
   takeInteractionSnapshot,
   commitInteractionSnapshot,
 }) => {
-  const [selectedClipId, setSelectedClipId] = useState<string | null>(null);
-  const [playhead, setPlayhead] = useState(0); // in seconds
+  const [selectedClipId, setSelectedClipId] = useState<string | null>(() => clips[0]?.id || null);
+  const [playhead, setPlayhead] = useState(0);
   const [isPlaying, setIsPlaying] = useState(false);
-  const [selectedClipDetails, setSelectedClipDetails] = useState<AudioClip | null>(null);
+  const [loopPlayback, setLoopPlayback] = useState(true);
+  const [snapGridSec, setSnapGridSec] = useState<number>(0);
+  const [timelineZoom, setTimelineZoom] = useState<number>(1);
+  const [masterVolume, setMasterVolume] = useState<number>(1.0);
 
-  // Audio loading / setup flags
+  // Metronome state
+  const [metronomeOn, setMetronomeOn] = useState(false);
+  const [bpm, setBpm] = useState(110);
+  const metronomeTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const metronomeBeatRef = useRef(0);
+
+  // Microphone recording state
+  const [isMicRecording, setIsMicRecording] = useState(false);
+  const [micSeconds, setMicSeconds] = useState(0);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const mediaStreamRef = useRef<MediaStream | null>(null);
+  const micChunksRef = useRef<Blob[]>([]);
+  const micTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  // UI status / toast banner
+  const [statusNotice, setStatusNotice] = useState<{ type: "info" | "error"; text: string } | null>(null);
   const [isSynthesizing, setIsSynthesizing] = useState(false);
   const [isCustomInstrumentsOpen, setIsCustomInstrumentsOpen] = useState(false);
   const [savedCustomInstruments, setSavedCustomInstruments] = useState<AudioClip[]>([]);
+  const [desktopRackTab, setDesktopRackTab] = useState<"all" | "eq" | "dynamic" | "voice">("all");
 
-  // Synchronize browser history / mobile device back button with Custom Instruments Board modal
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const instrumentInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Refs for instant live resync during playback
+  const isPlayingRef = useRef(isPlaying);
+  isPlayingRef.current = isPlaying;
+  const loopPlaybackRef = useRef(loopPlayback);
+  loopPlaybackRef.current = loopPlayback;
+  const equalizerRef = useRef(equalizer);
+  equalizerRef.current = equalizer;
+  const dynamicAudioRef = useRef(dynamicAudio);
+  dynamicAudioRef.current = dynamicAudio;
+  const voiceSettingsRef = useRef(voiceSettings);
+  voiceSettingsRef.current = voiceSettings;
+  const resyncDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingHistoryResyncRef = useRef(false);
+
+  const showNotice = useCallback((text: string, type: "info" | "error" = "info") => {
+    setStatusNotice({ type, text });
+  }, []);
+
+  useEffect(() => {
+    if (!statusNotice) return;
+    const t = setTimeout(() => setStatusNotice(null), 4000);
+    return () => clearTimeout(t);
+  }, [statusNotice]);
+
   useEffect(() => {
     if (isCustomInstrumentsOpen) {
       window.history.pushState({ view: "instruments" }, "");
@@ -87,65 +195,246 @@ export const EditorView: React.FC<EditorViewProps> = ({
         setIsCustomInstrumentsOpen(false);
       }
     };
-
     window.addEventListener("popstate", handlePopState);
-    return () => {
-      window.removeEventListener("popstate", handlePopState);
-    };
+    return () => window.removeEventListener("popstate", handlePopState);
   }, [isCustomInstrumentsOpen]);
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const instrumentInputRef = useRef<HTMLInputElement | null>(null);
-  const [desktopRackTab, setDesktopRackTab] = useState<"all" | "eq" | "dynamic" | "voice">("all");
+
+  // Metronome loop
+  useEffect(() => {
+    if (metronomeTimerRef.current) {
+      clearInterval(metronomeTimerRef.current);
+      metronomeTimerRef.current = null;
+    }
+    if (metronomeOn) {
+      metronomeBeatRef.current = 0;
+      engine.playMetronomeClick(true);
+      const intervalMs = Math.round((60 / bpm) * 1000);
+      metronomeTimerRef.current = setInterval(() => {
+        metronomeBeatRef.current = (metronomeBeatRef.current + 1) % 4;
+        engine.playMetronomeClick(metronomeBeatRef.current === 0);
+      }, intervalMs);
+    }
+    return () => {
+      if (metronomeTimerRef.current) clearInterval(metronomeTimerRef.current);
+    };
+  }, [metronomeOn, bpm, engine]);
+
+  useEffect(() => {
+    return () => {
+      if (micTimerRef.current) clearInterval(micTimerRef.current);
+      if (resyncDebounceRef.current) clearTimeout(resyncDebounceRef.current);
+      mediaStreamRef.current?.getTracks().forEach((t) => t.stop());
+    };
+  }, []);
 
   const timelineLength = Math.max(8.0, engine.getTimelineLength(clips));
+  const selectedClipDetails = selectedClipId ? clips.find((c) => c.id === selectedClipId) || null : null;
 
-  // Desktop keyboard spacebar shortcut for play/pause
+  const isClipAudible = useCallback((clip: AudioClip, list: AudioClip[]) => {
+    const hasSolo = list.some((c) => c.solo);
+    return hasSolo ? Boolean(clip.solo && !clip.muted) : !clip.muted;
+  }, []);
+
+  // Re-schedules live timeline playback seamlessly at the exact current playhead whenever timeline structure changes
+  const resyncLiveTimeline = useCallback(
+    (nextClips: AudioClip[], overridePos?: number, overrideLoop?: boolean) => {
+      if (!isPlayingRef.current) return;
+      if (nextClips.length === 0) {
+        engine.stopPlayingTimeline();
+        setIsPlaying(false);
+        setPlayhead(0);
+        return;
+      }
+
+      const nextLen = Math.max(8.0, engine.getTimelineLength(nextClips));
+      const rawPos = overridePos !== undefined ? overridePos : engine.getCurrentPlayhead();
+      const targetPos = rawPos >= nextLen ? 0 : Math.max(0, rawPos);
+      const shouldLoop = overrideLoop !== undefined ? overrideLoop : loopPlaybackRef.current;
+
+      engine.playTimeline(
+        nextClips,
+        equalizerRef.current,
+        dynamicAudioRef.current,
+        voiceSettingsRef.current,
+        (currentPos) => setPlayhead(Math.min(nextLen, currentPos)),
+        () => {
+          setIsPlaying(false);
+          setPlayhead(0);
+        },
+        targetPos,
+        shouldLoop
+      );
+    },
+    [engine]
+  );
+
+  // Throttled live resync for continuous timeline drags / trim sliders
+  const scheduleLiveResync = useCallback(
+    (nextClips: AudioClip[]) => {
+      if (!isPlayingRef.current) return;
+      if (resyncDebounceRef.current) clearTimeout(resyncDebounceRef.current);
+      resyncDebounceRef.current = setTimeout(() => {
+        resyncLiveTimeline(nextClips);
+      }, 60);
+    },
+    [resyncLiveTimeline]
+  );
+
+  // Resync live audio when Undo/Redo changes clips while playing
+  useEffect(() => {
+    if (!pendingHistoryResyncRef.current) return;
+    pendingHistoryResyncRef.current = false;
+    if (isPlayingRef.current) {
+      resyncLiveTimeline(clips);
+    }
+  }, [clips, resyncLiveTimeline]);
+
+  const handleUndo = useCallback(() => {
+    if (!canUndo) return;
+    pendingHistoryResyncRef.current = true;
+    undo();
+  }, [canUndo, undo]);
+
+  const handleRedo = useCallback(() => {
+    if (!canRedo) return;
+    pendingHistoryResyncRef.current = true;
+    redo();
+  }, [canRedo, redo]);
+
+  const handleTogglePlay = useCallback(() => {
+    if (clips.length === 0) {
+      showNotice("Add an audio track, record vocals, or load the Demo Fusion mix first.");
+      return;
+    }
+    if (isPlaying) {
+      engine.stopPlayingTimeline();
+      setIsPlaying(false);
+    } else {
+      const startAt = playhead >= timelineLength ? 0 : playhead;
+      setIsPlaying(true);
+      engine.playTimeline(
+        clips,
+        equalizer,
+        dynamicAudio,
+        voiceSettings,
+        (currentPos) => setPlayhead(Math.min(timelineLength, currentPos)),
+        () => {
+          setIsPlaying(false);
+          setPlayhead(0);
+        },
+        startAt,
+        loopPlayback
+      );
+    }
+  }, [clips, isPlaying, playhead, timelineLength, engine, equalizer, dynamicAudio, voiceSettings, loopPlayback, showNotice]);
+
+  const handleStop = () => {
+    engine.stopPlayingTimeline();
+    setIsPlaying(false);
+    setPlayhead(0);
+  };
+
+  const handleSplit = useCallback(() => {
+    if (!selectedClipId) return;
+    const oldIdx = clips.findIndex((c) => c.id === selectedClipId);
+    const splitRes = engine.splitClip(clips, selectedClipId, playhead);
+    if (splitRes === clips) {
+      showNotice("Move the playhead inside the selected clip before splitting.", "error");
+      return;
+    }
+    const updated = splitRes.map((c) => ({
+      ...c,
+      waveformPeaks: engine.computeWaveformPeaks(c.buffer),
+    }));
+    setClips(updated);
+    if (oldIdx >= 0 && updated[oldIdx]) {
+      setSelectedClipId(updated[oldIdx].id);
+    }
+    resyncLiveTimeline(updated);
+    showNotice("Clip split at playhead.");
+  }, [selectedClipId, clips, playhead, engine, setClips, resyncLiveTimeline, showNotice]);
+
+  const handleDeleteSelected = useCallback(() => {
+    if (!selectedClipId) return;
+    const remains = clips.filter((c) => c.id !== selectedClipId);
+    setClips(remains);
+    setSelectedClipId(remains[0]?.id || null);
+    resyncLiveTimeline(remains);
+  }, [selectedClipId, clips, setClips, resyncLiveTimeline]);
+
+  const handleDuplicateSelected = () => {
+    if (!selectedClipDetails) return;
+    const newId = `${selectedClipDetails.id}-copy-${Date.now()}`;
+    const nextStart = selectedClipDetails.startOffset + selectedClipDetails.durationInCut / selectedClipDetails.speed;
+    const copy: AudioClip = {
+      ...selectedClipDetails,
+      id: newId,
+      name: `${selectedClipDetails.name} (Copy)`,
+      startOffset: Number(nextStart.toFixed(2)),
+      equalizer: selectedClipDetails.equalizer ? { ...selectedClipDetails.equalizer } : undefined,
+      dynamicAudio: selectedClipDetails.dynamicAudio ? { ...selectedClipDetails.dynamicAudio } : undefined,
+      voiceSettings: selectedClipDetails.voiceSettings ? { ...selectedClipDetails.voiceSettings } : undefined,
+    };
+    const nextClips = [...clips, copy];
+    setClips(nextClips);
+    setSelectedClipId(newId);
+    resyncLiveTimeline(nextClips);
+    showNotice("Duplicated selected layer.");
+  };
+
+  const handleReverseSelected = () => {
+    if (!selectedClipDetails) return;
+    const revBuf = engine.reverseAudioBuffer(selectedClipDetails.buffer);
+    const nextClips = clips.map((c) =>
+      c.id === selectedClipDetails.id
+        ? {
+            ...c,
+            buffer: revBuf,
+            reversed: !c.reversed,
+            waveformPeaks: engine.computeWaveformPeaks(revBuf),
+          }
+        : c
+    );
+    setClips(nextClips);
+    resyncLiveTimeline(nextClips);
+    showNotice(selectedClipDetails.reversed ? "Restored forward audio." : "Reversed selected clip audio!");
+  };
+
+  // Global keyboard shortcuts
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (isCustomInstrumentsOpen) return;
+      const target = e.target as HTMLElement | null;
+      const isInput = target?.tagName === "INPUT" || target?.tagName === "TEXTAREA" || target?.tagName === "SELECT";
+      if (isInput) return;
+
       if (e.code === "Space") {
-        const target = e.target as HTMLElement | null;
-        const isInput = target?.tagName === "INPUT" || target?.tagName === "TEXTAREA";
-        if (!isInput) {
+        e.preventDefault();
+        handleTogglePlay();
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
+        e.preventDefault();
+        if (e.shiftKey) handleRedo();
+        else handleUndo();
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "y") {
+        e.preventDefault();
+        handleRedo();
+      } else if (e.key.toLowerCase() === "s" && !e.ctrlKey && !e.metaKey) {
+        e.preventDefault();
+        handleSplit();
+      } else if (e.key === "Delete" || e.key === "Backspace") {
+        if (selectedClipId) {
           e.preventDefault();
-          handleTogglePlay();
+          handleDeleteSelected();
         }
       }
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [isPlaying, clips, equalizer, dynamicAudio, voiceSettings, playhead]);
+  }, [isCustomInstrumentsOpen, handleTogglePlay, handleUndo, handleRedo, handleSplit, handleDeleteSelected, selectedClipId]);
 
-  useEffect(() => {
-    if (selectedClipId) {
-      const match = clips.find((c) => c.id === selectedClipId);
-      setSelectedClipDetails(match || null);
-    } else {
-      setSelectedClipDetails(null);
-    }
-  }, [selectedClipId, clips]);
-
-  // Find currently highlighted clip to connect EQ & Dynamic bands independently
-  const currentClip = clips.find((c) => c.id === selectedClipId);
-
-  // Resolved active state variables for GUI sliders
-  const activeEq = currentClip?.equalizer || {
-    isEnabled: false,
-    hz60: 0,
-    hz230: 0,
-    hz910: 0,
-    hz3600: 0,
-    hz14000: 0,
-    isBassBoost: false,
-    isSurroundSound: false,
-  };
-
-  const activeDyn = currentClip?.dynamicAudio || {
-    lowFreq: 1.0,
-    medFreq: 1.0,
-    highFreq: 1.0,
-  };
-
-  const activeVoice: VoiceSettings = currentClip?.voiceSettings || voiceSettings;
+  const activeEq = selectedClipDetails?.equalizer || equalizer;
+  const activeDyn = selectedClipDetails?.dynamicAudio || dynamicAudio;
+  const activeVoice: VoiceSettings = selectedClipDetails?.voiceSettings || voiceSettings;
 
   const updateActiveVoice = (newVoice: VoiceSettings) => {
     if (selectedClipId) {
@@ -158,7 +447,8 @@ export const EditorView: React.FC<EditorViewProps> = ({
                 c.id,
                 c.equalizer || equalizer,
                 c.dynamicAudio || dynamicAudio,
-                newVoice
+                newVoice,
+                { volume: c.volume, pan: c.pan, isAudible: isClipAudible(c, prev) }
               );
             }
             return updated;
@@ -171,28 +461,11 @@ export const EditorView: React.FC<EditorViewProps> = ({
       if (isPlaying) {
         clips.forEach((c) => {
           if (!c.voiceSettings) {
-            engine.updateActiveClipParams(
-              c.id,
-              c.equalizer || equalizer,
-              c.dynamicAudio || dynamicAudio,
-              newVoice
-            );
+            engine.updateActiveClipParams(c.id, c.equalizer || equalizer, c.dynamicAudio || dynamicAudio, newVoice);
           }
         });
       }
     }
-  };
-
-  const resetActiveVoice = () => {
-    const defaultVoice: VoiceSettings = {
-      isEnabled: false,
-      filterType: "neutral",
-      reverbAmount: 15,
-      echoLevel: 0,
-      noiseCancellation: false,
-      vocalEnhancement: false,
-    };
-    updateActiveVoice(defaultVoice);
   };
 
   const updateActiveEq = (newEq: EqualizerSettings) => {
@@ -202,7 +475,13 @@ export const EditorView: React.FC<EditorViewProps> = ({
           if (c.id === selectedClipId) {
             const updated = { ...c, equalizer: newEq };
             if (isPlaying) {
-              engine.updateActiveClipParams(c.id, newEq, c.dynamicAudio || activeDyn, c.voiceSettings || voiceSettings);
+              engine.updateActiveClipParams(
+                c.id,
+                newEq,
+                c.dynamicAudio || dynamicAudio,
+                c.voiceSettings || voiceSettings,
+                { volume: c.volume, pan: c.pan, isAudible: isClipAudible(c, prev) }
+              );
             }
             return updated;
           }
@@ -211,6 +490,13 @@ export const EditorView: React.FC<EditorViewProps> = ({
       );
     } else {
       setEqualizer(newEq);
+      if (isPlaying) {
+        clips.forEach((c) => {
+          if (!c.equalizer) {
+            engine.updateActiveClipParams(c.id, newEq, c.dynamicAudio || dynamicAudio, c.voiceSettings || voiceSettings);
+          }
+        });
+      }
     }
   };
 
@@ -221,7 +507,13 @@ export const EditorView: React.FC<EditorViewProps> = ({
           if (c.id === selectedClipId) {
             const updated = { ...c, dynamicAudio: newDyn };
             if (isPlaying) {
-              engine.updateActiveClipParams(c.id, c.equalizer || activeEq, newDyn, c.voiceSettings || voiceSettings);
+              engine.updateActiveClipParams(
+                c.id,
+                c.equalizer || equalizer,
+                newDyn,
+                c.voiceSettings || voiceSettings,
+                { volume: c.volume, pan: c.pan, isAudible: isClipAudible(c, prev) }
+              );
             }
             return updated;
           }
@@ -230,11 +522,28 @@ export const EditorView: React.FC<EditorViewProps> = ({
       );
     } else {
       setDynamicAudio(newDyn);
+      if (isPlaying) {
+        clips.forEach((c) => {
+          if (!c.dynamicAudio) {
+            engine.updateActiveClipParams(c.id, c.equalizer || equalizer, newDyn, c.voiceSettings || voiceSettings);
+          }
+        });
+      }
     }
   };
 
-  const resetActiveEq = () => {
-    const defaultEq: EqualizerSettings = {
+  const resetActiveVoice = () =>
+    updateActiveVoice({
+      isEnabled: false,
+      filterType: "neutral",
+      reverbAmount: 15,
+      echoLevel: 0,
+      noiseCancellation: false,
+      vocalEnhancement: false,
+    });
+
+  const resetActiveEq = () =>
+    updateActiveEq({
       isEnabled: true,
       hz60: 0,
       hz230: 0,
@@ -243,25 +552,19 @@ export const EditorView: React.FC<EditorViewProps> = ({
       hz14000: 0,
       isBassBoost: false,
       isSurroundSound: false,
-    };
-    updateActiveEq(defaultEq);
-  };
+    });
 
-  const resetActiveDyn = () => {
-    const defaultDyn: DynamicAudioSettings = {
+  const resetActiveDyn = () =>
+    updateActiveDyn({
       lowFreq: 1.0,
       medFreq: 1.0,
       highFreq: 1.0,
-    };
-    updateActiveDyn(defaultDyn);
-  };
+    });
 
-  // Lazy synthesize default multi-track loops if timeline is empty
   const loadDefaultPresetLoops = async () => {
     setIsSynthesizing(true);
     try {
-      engine.getContext(); // trigger init
-      
+      engine.getContext();
       const sitarDrone = engine.generateProceduralBuffer("Raga Drone", 8.0);
       const tablaPerc = engine.generateProceduralBuffer("Tabla Beat", 8.0);
       const dholPerc = engine.generateProceduralBuffer("Punjabi Dhol", 8.0);
@@ -269,7 +572,7 @@ export const EditorView: React.FC<EditorViewProps> = ({
 
       const defaultClips: AudioClip[] = [
         {
-          id: "track-1-drone",
+          id: `track-drone-${Date.now()}`,
           name: "Sitar Alap Drone",
           trackId: "drone",
           buffer: sitarDrone,
@@ -278,32 +581,15 @@ export const EditorView: React.FC<EditorViewProps> = ({
           startInCut: 0.0,
           durationInCut: 8.0,
           speed: 1.0,
-          equalizer: {
-            isEnabled: true,
-            hz60: 2,
-            hz230: 1,
-            hz910: 0,
-            hz3600: 3,
-            hz14000: 5,
-            isBassBoost: false,
-            isSurroundSound: true, // Swirling atmospheric feel
-          },
-          dynamicAudio: {
-            lowFreq: 0.9,
-            medFreq: 1.1,
-            highFreq: 1.25,
-          },
-          voiceSettings: {
-            isEnabled: true,
-            filterType: "cosmic",
-            reverbAmount: 40,
-            echoLevel: 20,
-            noiseCancellation: false,
-            vocalEnhancement: true,
-          }
+          volume: 0.9,
+          pan: -0.15,
+          waveformPeaks: engine.computeWaveformPeaks(sitarDrone),
+          equalizer: { isEnabled: true, hz60: 2, hz230: 1, hz910: 0, hz3600: 3, hz14000: 4, isBassBoost: false, isSurroundSound: true },
+          dynamicAudio: { lowFreq: 0.9, medFreq: 1.1, highFreq: 1.2 },
+          voiceSettings: { isEnabled: true, filterType: "cosmic", reverbAmount: 35, echoLevel: 15, noiseCancellation: false, vocalEnhancement: true },
         },
         {
-          id: "track-2-tabla",
+          id: `track-tabla-${Date.now()}`,
           name: "Classic TeenTaal Tabla",
           trackId: "tabla",
           buffer: tablaPerc,
@@ -312,67 +598,32 @@ export const EditorView: React.FC<EditorViewProps> = ({
           startInCut: 0.0,
           durationInCut: 8.0,
           speed: 1.0,
-          equalizer: {
-            isEnabled: true,
-            hz60: 4,
-            hz230: 2,
-            hz910: -1,
-            hz3600: 0,
-            hz14000: 1,
-            isBassBoost: true, // Deep resonant ghe strokes
-            isSurroundSound: false,
-          },
-          dynamicAudio: {
-            lowFreq: 1.2,
-            medFreq: 0.95,
-            highFreq: 0.9,
-          },
-          voiceSettings: {
-            isEnabled: true,
-            filterType: "warm",
-            reverbAmount: 12,
-            echoLevel: 0,
-            noiseCancellation: true,
-            vocalEnhancement: false,
-          }
+          volume: 1.0,
+          pan: 0.1,
+          waveformPeaks: engine.computeWaveformPeaks(tablaPerc),
+          equalizer: { isEnabled: true, hz60: 4, hz230: 2, hz910: -1, hz3600: 0, hz14000: 1, isBassBoost: true, isSurroundSound: false },
+          dynamicAudio: { lowFreq: 1.15, medFreq: 0.95, highFreq: 0.95 },
+          voiceSettings: { isEnabled: true, filterType: "warm", reverbAmount: 12, echoLevel: 0, noiseCancellation: true, vocalEnhancement: false },
         },
         {
-          id: "track-3-dhol",
-          name: "Neon Punjabi Dhol Beat",
+          id: `track-dhol-${Date.now()}`,
+          name: "Punjabi Dhol Groove",
           trackId: "dhol",
           buffer: dholPerc,
           duration: 8.0,
-          startOffset: 2.0, // starts slightly staggered
+          startOffset: 2.0,
           startInCut: 0.0,
           durationInCut: 6.0,
           speed: 1.0,
-          equalizer: {
-            isEnabled: true,
-            hz60: 6,
-            hz230: 3,
-            hz910: -1,
-            hz3600: 1,
-            hz14000: 3,
-            isBassBoost: true, // Thumping low-end kick energy
-            isSurroundSound: false,
-          },
-          dynamicAudio: {
-            lowFreq: 1.35,
-            medFreq: 0.9,
-            highFreq: 1.15,
-          },
-          voiceSettings: {
-            isEnabled: true,
-            filterType: "bright",
-            reverbAmount: 10,
-            echoLevel: 5,
-            noiseCancellation: true,
-            vocalEnhancement: true,
-          }
+          volume: 0.95,
+          pan: -0.1,
+          waveformPeaks: engine.computeWaveformPeaks(dholPerc),
+          equalizer: { isEnabled: true, hz60: 5, hz230: 2, hz910: -1, hz3600: 1, hz14000: 2, isBassBoost: true, isSurroundSound: false },
+          dynamicAudio: { lowFreq: 1.25, medFreq: 0.95, highFreq: 1.1 },
         },
         {
-          id: "track-4-flute",
-          name: "Sufi Flute Solo",
+          id: `track-flute-${Date.now()}`,
+          name: "Sufi Bansuri Solo",
           trackId: "flute",
           buffer: sufiFlute,
           duration: 8.0,
@@ -380,344 +631,413 @@ export const EditorView: React.FC<EditorViewProps> = ({
           startInCut: 0.0,
           durationInCut: 7.0,
           speed: 1.0,
-          equalizer: {
-            isEnabled: true,
-            hz60: -4, // Keep low frequencies clean/uncluttered
-            hz230: 0,
-            hz910: 2,
-            hz3600: 4,
-            hz14000: 5, // Shimmering high-end breath presence
-            isBassBoost: false,
-            isSurroundSound: true,
-          },
-          dynamicAudio: {
-            lowFreq: 0.5,
-            medFreq: 1.2,
-            highFreq: 1.3,
-          },
-          voiceSettings: {
-            isEnabled: true,
-            filterType: "temple",
-            reverbAmount: 55,
-            echoLevel: 35,
-            noiseCancellation: false,
-            vocalEnhancement: true,
-          }
+          volume: 1.0,
+          pan: 0.2,
+          waveformPeaks: engine.computeWaveformPeaks(sufiFlute),
+          equalizer: { isEnabled: true, hz60: -3, hz230: 0, hz910: 2, hz3600: 4, hz14000: 4, isBassBoost: false, isSurroundSound: true },
+          dynamicAudio: { lowFreq: 0.6, medFreq: 1.15, highFreq: 1.25 },
+          voiceSettings: { isEnabled: true, filterType: "temple", reverbAmount: 45, echoLevel: 25, noiseCancellation: false, vocalEnhancement: true },
         },
       ];
 
       setClips(defaultClips);
-      setSelectedClipId("track-1-drone");
+      setSelectedClipId(defaultClips[0].id);
+      setPlayhead(0);
+      resyncLiveTimeline(defaultClips, 0);
+      showNotice("Loaded 4-layer Demo Fusion Mix. Press Play (Space) to listen!");
     } catch (e) {
       console.error(e);
+      showNotice("Could not initialize audio demo.", "error");
     } finally {
       setIsSynthesizing(false);
     }
   };
 
-  // Prepopulate on component mount is removed to keep timeline empty by default
-  useEffect(() => {
-    // Keep timeline completely empty on load
-  }, []);
-
-  const handleTogglePlay = () => {
-    if (isPlaying) {
-      engine.stopPlayingTimeline();
-      setIsPlaying(false);
-    } else {
-      setIsPlaying(true);
-      engine.playTimeline(
-        clips,
-        equalizer,
-        dynamicAudio,
-        voiceSettings,
-        (currentPos) => {
-          setPlayhead(Math.min(timelineLength, currentPos));
-        },
-        () => {
-          setIsPlaying(false);
-          setPlayhead(0);
-        },
-        playhead
-      );
+  const handleAddQuickLoop = (name: string, type: string, trackKey: string) => {
+    try {
+      engine.getContext();
+      const buf = engine.generateProceduralBuffer(type, 8.0);
+      const id = `${trackKey}-${Date.now()}`;
+      const newClip: AudioClip = {
+        id,
+        name,
+        trackId: trackKey,
+        buffer: buf,
+        duration: 8.0,
+        startOffset: 0,
+        startInCut: 0.0,
+        durationInCut: 8.0,
+        speed: 1.0,
+        volume: 1.0,
+        pan: 0,
+        waveformPeaks: engine.computeWaveformPeaks(buf),
+        equalizer: { isEnabled: true, hz60: 0, hz230: 0, hz910: 0, hz3600: 0, hz14000: 0, isBassBoost: false, isSurroundSound: false },
+        dynamicAudio: { lowFreq: 1.0, medFreq: 1.0, highFreq: 1.0 },
+      };
+      const nextClips = [...clips, newClip];
+      setClips(nextClips);
+      setSelectedClipId(id);
+      resyncLiveTimeline(nextClips);
+      showNotice(`Added "${name}" loop to timeline.`);
+    } catch (e) {
+      console.error(e);
+      showNotice("Failed to synthesize loop.", "error");
     }
   };
 
-  const handleStop = () => {
-    engine.stopPlayingTimeline();
-    setIsPlaying(false);
-    setPlayhead(0);
+  const toggleMicRecording = async () => {
+    if (isMicRecording) {
+      if (micTimerRef.current) {
+        clearInterval(micTimerRef.current);
+        micTimerRef.current = null;
+      }
+      mediaRecorderRef.current?.stop();
+      setIsMicRecording(false);
+      return;
+    }
+
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      showNotice("Microphone recording requires HTTPS or localhost.", "error");
+      return;
+    }
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      mediaStreamRef.current = stream;
+      micChunksRef.current = [];
+
+      const recorder = new MediaRecorder(stream);
+      mediaRecorderRef.current = recorder;
+
+      recorder.ondataavailable = (ev) => {
+        if (ev.data.size > 0) micChunksRef.current.push(ev.data);
+      };
+
+      recorder.onstop = async () => {
+        stream.getTracks().forEach((t) => t.stop());
+        mediaStreamRef.current = null;
+        try {
+          setIsSynthesizing(true);
+          const blob = new Blob(micChunksRef.current, { type: recorder.mimeType || "audio/webm" });
+          const arrayBuf = await blob.arrayBuffer();
+          const audioCtx = engine.getContext();
+          const decoded = await audioCtx.decodeAudioData(arrayBuf);
+          const newId = `mic-vocal-${Date.now()}`;
+          const micClip: AudioClip = {
+            id: newId,
+            name: `Vocal Take ${clips.filter((c) => c.trackId === "mic").length + 1}`,
+            trackId: "mic",
+            buffer: decoded,
+            duration: decoded.duration,
+            startOffset: playhead,
+            startInCut: 0,
+            durationInCut: decoded.duration,
+            speed: 1.0,
+            volume: 1.0,
+            pan: 0,
+            waveformPeaks: engine.computeWaveformPeaks(decoded),
+            equalizer: { isEnabled: true, hz60: -2, hz230: 0, hz910: 1, hz3600: 3, hz14000: 2, isBassBoost: false, isSurroundSound: false },
+            dynamicAudio: { lowFreq: 0.9, medFreq: 1.15, highFreq: 1.1 },
+            voiceSettings: { isEnabled: true, filterType: "warm", reverbAmount: 20, echoLevel: 5, noiseCancellation: true, vocalEnhancement: true },
+          };
+          setClips((prev) => {
+            const next = [...prev, micClip];
+            resyncLiveTimeline(next);
+            return next;
+          });
+          setSelectedClipId(newId);
+          showNotice(`Recorded ${decoded.duration.toFixed(1)}s vocal take onto timeline!`);
+        } catch (err) {
+          console.error("Failed to decode mic audio", err);
+          showNotice("Could not process microphone recording.", "error");
+        } finally {
+          setIsSynthesizing(false);
+          setMicSeconds(0);
+        }
+      };
+
+      recorder.start();
+      setIsMicRecording(true);
+      setMicSeconds(0);
+      micTimerRef.current = setInterval(() => setMicSeconds((s) => s + 1), 1000);
+    } catch {
+      showNotice("Microphone access denied or unavailable.", "error");
+    }
   };
 
-  // Perform split clip at current playhead cursor
-  const handleSplit = () => {
-    if (!selectedClipId) return;
-    const splitRes = engine.splitClip(clips, selectedClipId, playhead);
-    setClips(splitRes);
-  };
-
-  // Delete clip from timeline
-  const handleDeleteSelected = () => {
-    if (!selectedClipId) return;
-    const remains = clips.filter((c) => c.id !== selectedClipId);
-    setClips(remains);
-    setSelectedClipId(remains[0]?.id || null);
-  };
-
-  // Add individual predefined procedural synthesizer segment 
-  const handleAddTrack = (name: string, type: string) => {
-    const defaultOffset = timelineLength; // append at end
-    const buf = engine.generateProceduralBuffer(type, 8.0);
-    const newClip: AudioClip = {
-      id: `${type.toLowerCase()}-${Date.now()}`,
-      name: `${name} ${clips.length + 1}`,
-      trackId: type.toLowerCase().replace(" ", "-"),
-      buffer: buf,
-      duration: 8.0,
-      startOffset: defaultOffset,
+  const decodeAndCreateClip = async (file: File, trackId: string): Promise<AudioClip> => {
+    const audioCtx = engine.getContext();
+    const arrayBuffer = await file.arrayBuffer();
+    const decodedBuffer = await audioCtx.decodeAudioData(arrayBuffer);
+    return {
+      id: `${trackId}-upload-${Date.now()}`,
+      name: file.name.replace(/\.[^/.]+$/, "").substring(0, 26) || "Imported Audio",
+      trackId,
+      buffer: decodedBuffer,
+      duration: decodedBuffer.duration,
+      startOffset: clips.length === 0 ? 0 : playhead,
       startInCut: 0.0,
-      durationInCut: 8.0,
+      durationInCut: decodedBuffer.duration,
       speed: 1.0,
-      equalizer: {
-        isEnabled: true,
-        hz60: 0,
-        hz230: 0,
-        hz910: 0,
-        hz3600: 0,
-        hz14000: 0,
-        isBassBoost: false,
-        isSurroundSound: false,
-      },
-      dynamicAudio: {
-        lowFreq: 1.0,
-        medFreq: 1.0,
-        highFreq: 1.0,
-      },
+      volume: 1.0,
+      pan: 0,
+      waveformPeaks: engine.computeWaveformPeaks(decodedBuffer),
+      equalizer: { isEnabled: true, hz60: 0, hz230: 0, hz910: 0, hz3600: 0, hz14000: 0, isBassBoost: false, isSurroundSound: false },
+      dynamicAudio: { lowFreq: 1.0, medFreq: 1.0, highFreq: 1.0 },
     };
-    setClips([...clips, newClip]);
-    setSelectedClipId(newClip.id);
   };
 
-  // Instrument customs file uploads
   const handleInstrumentUpload = async (event: React.ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
     if (!file) return;
-
-    // Reset value so same file can be uploaded again repeatedly
     event.target.value = "";
-
     setIsSynthesizing(true);
     try {
-      const audioCtx = engine.getContext();
-      const arrayBuffer = await file.arrayBuffer();
-      const decodedBuffer = await audioCtx.decodeAudioData(arrayBuffer);
-
-      const newClip: AudioClip = {
-        id: `instrument-upload-${Date.now()}`,
-        name: file.name.substring(0, 24) || "My Instrument",
-        trackId: "instrument",
-        buffer: decodedBuffer,
-        duration: decodedBuffer.duration,
-        startOffset: engine.getTimelineLength(clips),
-        startInCut: 0.0,
-        durationInCut: decodedBuffer.duration,
-        speed: 1.0,
-        equalizer: {
-          isEnabled: true,
-          hz60: 0,
-          hz230: 0,
-          hz910: 0,
-          hz3600: 0,
-          hz14000: 0,
-          isBassBoost: false,
-          isSurroundSound: false,
-        },
-        dynamicAudio: {
-          lowFreq: 1.0,
-          medFreq: 1.0,
-          highFreq: 1.0,
-        },
-      };
-
-      setSavedCustomInstruments((prev) => [...prev, newClip]);
-    } catch (e) {
-      console.error("Failed to decode instrument audio file", e);
-      alert("Unsupported format. Please select standard MP3, WAV or AAC audio files.");
+      const clip = await decodeAndCreateClip(file, "instrument");
+      setSavedCustomInstruments((prev) => [...prev, clip]);
+      showNotice(`Saved "${clip.name}" to your Instrument Library.`);
+    } catch {
+      showNotice("Unsupported audio format. Try MP3, WAV, AAC, OGG, or M4A.", "error");
     } finally {
       setIsSynthesizing(false);
     }
   };
 
-  // User customs file uploads
   const handleFileUpload = async (event: React.ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
     if (!file) return;
-
-    // Reset value so same file can be uploaded again repeatedly
     event.target.value = "";
-
     setIsSynthesizing(true);
     try {
-      const audioCtx = engine.getContext();
-      const arrayBuffer = await file.arrayBuffer();
-      const decodedBuffer = await audioCtx.decodeAudioData(arrayBuffer);
-
-      const newClip: AudioClip = {
-        id: `user-upload-${Date.now()}`,
-        name: file.name.substring(0, 24) || "My Upload",
-        trackId: "user",
-        buffer: decodedBuffer,
-        duration: decodedBuffer.duration,
-        startOffset: engine.getTimelineLength(clips),
-        startInCut: 0.0,
-        durationInCut: decodedBuffer.duration,
-        speed: 1.0,
-        equalizer: {
-          isEnabled: true,
-          hz60: 0,
-          hz230: 0,
-          hz910: 0,
-          hz3600: 0,
-          hz14000: 0,
-          isBassBoost: false,
-          isSurroundSound: false,
-        },
-        dynamicAudio: {
-          lowFreq: 1.0,
-          medFreq: 1.0,
-          highFreq: 1.0,
-        },
-      };
-
-      setClips([...clips, newClip]);
-      setSelectedClipId(newClip.id);
-    } catch (e) {
-      console.error("Failed to decode custom audio file", e);
-      alert("Unsupported format. Please select standard MP3, WAV or AAC audio files.");
+      const clip = await decodeAndCreateClip(file, "user");
+      const nextClips = [...clips, clip];
+      setClips(nextClips);
+      setSelectedClipId(clip.id);
+      resyncLiveTimeline(nextClips);
+      showNotice(`Imported "${clip.name}" onto timeline.`);
+    } catch {
+      showNotice("Unsupported audio format. Try MP3, WAV, AAC, OGG, or M4A.", "error");
     } finally {
       setIsSynthesizing(false);
     }
   };
 
-  // Clip speed value updates
-  const handleClipSpeedChange = (speedVal: number) => {
+  // Instant update helper: updates mix/DSP in-place OR triggers live timeline resync for timing/trim changes
+  const updateSelectedClip = (
+    patch: Partial<AudioClip>,
+    mode: "inplace" | "resync" | "none" = "none"
+  ) => {
     if (!selectedClipId) return;
-    setClips(
-      clips.map((c) => {
-        if (c.id === selectedClipId) {
-          return { ...c, speed: speedVal };
+    setClips((prev) => {
+      const next = prev.map((c) => (c.id === selectedClipId ? { ...c, ...patch } : c));
+      const updated = next.find((c) => c.id === selectedClipId);
+      if (updated && isPlayingRef.current) {
+        if (mode === "inplace") {
+          engine.updateActiveClipParams(
+            updated.id,
+            updated.equalizer || equalizer,
+            updated.dynamicAudio || dynamicAudio,
+            updated.voiceSettings || voiceSettings,
+            {
+              volume: updated.volume,
+              pan: updated.pan,
+              isAudible: isClipAudible(updated, next),
+              speed: updated.speed,
+              pitchCents: updated.pitchCents,
+            }
+          );
+        } else if (mode === "resync") {
+          scheduleLiveResync(next);
         }
-        return c;
-      })
-    );
+      }
+      return next;
+    });
   };
 
-  // Clip start offset updates (horizontal drag mock)
-  const handleClipOffsetChange = (offsetVal: number) => {
-    if (!selectedClipId) return;
-    setClips(
-      clips.map((c) => {
-        if (c.id === selectedClipId) {
-          return { ...c, startOffset: Math.max(0, offsetVal) };
-        }
-        return c;
-      })
-    );
+  const toggleClipMute = (clipId: string) => {
+    setClips((prev) => {
+      const next = prev.map((c) => (c.id === clipId ? { ...c, muted: !c.muted } : c));
+      if (isPlayingRef.current) {
+        next.forEach((c) => {
+          engine.updateActiveClipParams(c.id, c.equalizer || equalizer, c.dynamicAudio || dynamicAudio, c.voiceSettings || voiceSettings, {
+            volume: c.volume,
+            pan: c.pan,
+            isAudible: isClipAudible(c, next),
+          });
+        });
+      }
+      return next;
+    });
   };
 
-  // Modular Render Sections
+  const toggleClipSolo = (clipId: string) => {
+    setClips((prev) => {
+      const next = prev.map((c) => (c.id === clipId ? { ...c, solo: !c.solo } : c));
+      if (isPlayingRef.current) {
+        next.forEach((c) => {
+          engine.updateActiveClipParams(c.id, c.equalizer || equalizer, c.dynamicAudio || dynamicAudio, c.voiceSettings || voiceSettings, {
+            volume: c.volume,
+            pan: c.pan,
+            isAudible: isClipAudible(c, next),
+          });
+        });
+      }
+      return next;
+    });
+  };
+
+  // Drag clip horizontally along timeline with live instant resync & optional Snap Grid
+  const startClipDrag = (e: React.PointerEvent<HTMLDivElement>, clip: AudioClip, trackContainer: HTMLDivElement | null) => {
+    if (!trackContainer) return;
+    setSelectedClipId(clip.id);
+    const startX = e.clientX;
+    const initialOffset = clip.startOffset;
+    const trackWidth = trackContainer.getBoundingClientRect().width || 300;
+    let moved = false;
+
+    const onMove = (moveEvent: PointerEvent) => {
+      const dx = moveEvent.clientX - startX;
+      if (Math.abs(dx) > 3 && !moved) {
+        moved = true;
+        takeInteractionSnapshot();
+      }
+      if (!moved) return;
+      const deltaSeconds = (dx / trackWidth) * timelineLength;
+      let nextOffset = Math.max(0, initialOffset + deltaSeconds);
+      if (snapGridSec > 0) {
+        nextOffset = Math.round(nextOffset / snapGridSec) * snapGridSec;
+      } else {
+        nextOffset = Math.round(nextOffset * 20) / 20;
+      }
+
+      setClips((prev) => {
+        const next = prev.map((c) => (c.id === clip.id ? { ...c, startOffset: nextOffset } : c));
+        scheduleLiveResync(next);
+        return next;
+      });
+    };
+
+    const onUp = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      if (moved) commitInteractionSnapshot();
+    };
+
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  };
+
   const renderSources = (isDesktop = false) => (
-    <div id={isDesktop ? "desktop-add-elements-grid" : "add-elements-grid"} className={isDesktop ? "flex flex-col gap-3" : "grid grid-cols-2 gap-3"}>
-      {/* Indian & Virtual Instruments */}
+    <div id={isDesktop ? "desktop-add-elements-grid" : "add-elements-grid"} className={isDesktop ? "flex flex-col gap-3" : "grid grid-cols-1 sm:grid-cols-2 gap-3"}>
+      {/* Live Microphone Vocal Recording */}
+      <div className="bg-slate-900 border border-slate-800 rounded-2xl p-3 flex flex-col gap-2">
+        <div className="flex items-center justify-between">
+          <span className="text-[10px] font-bold tracking-widest text-pink-400 uppercase font-mono">
+            LIVE VOCAL / MIC RECORDER
+          </span>
+          {isMicRecording && (
+            <span className="text-[10px] font-mono font-bold text-rose-400 animate-pulse">● {micSeconds}s</span>
+          )}
+        </div>
+        <p className="text-[10px] text-slate-400 leading-snug">
+          Record singing, voiceovers, or acoustic instruments directly to the timeline.
+        </p>
+        <button
+          type="button"
+          onClick={toggleMicRecording}
+          className={`w-full py-2.5 px-3 rounded-xl text-xs font-bold flex items-center justify-center gap-2 transition-all cursor-pointer ${
+            isMicRecording
+              ? "bg-rose-600 hover:bg-rose-500 text-white shadow-lg shadow-rose-950/50 animate-pulse"
+              : "bg-pink-600/20 hover:bg-pink-600/30 border border-pink-500/40 text-pink-300"
+          }`}
+        >
+          <Mic size={14} />
+          <span>{isMicRecording ? `Stop Recording (${micSeconds}s)` : "Record Microphone"}</span>
+        </button>
+      </div>
+
+      {/* 65+ Virtual Instruments */}
       <div className="bg-slate-900 border border-slate-800 rounded-2xl p-3 flex flex-col gap-2.5 justify-between">
         <div className="flex flex-col gap-1">
-          <span className="text-[10px] font-bold tracking-widest text-slate-500 uppercase">🎹 ADD INDIAN INSTRUMENTS</span>
-          <p className="text-[9px] text-slate-500">Play virtual software tracks or import custom instrumentation loops.</p>
+          <span className="text-[10px] font-bold tracking-widest text-slate-400 uppercase font-mono">
+            65+ VIRTUAL INSTRUMENTS
+          </span>
+          <p className="text-[10px] text-slate-500">Play keys, synths, basses, Indian classical &amp; drums.</p>
         </div>
 
-        <div className="flex items-center justify-between bg-slate-950/65 p-2 rounded-xl border border-slate-800">
+        <div className="flex items-center justify-between bg-slate-950/75 p-2.5 rounded-xl border border-slate-800">
           <div className="flex flex-col">
-            <span className="text-[10px] font-bold text-slate-200">Custom Instruments</span>
-            <span className="text-[8px] text-slate-500 font-mono">Launch 20+ Virtual Synths</span>
+            <span className="text-[11px] font-bold text-slate-200">Instrument Rack</span>
+            <span className="text-[9px] text-slate-500 font-mono">Piano, Sitar, 808s, Sequencer</span>
           </div>
-          
           <button
             id={isDesktop ? "desktop-custom-instruments-toggle" : "custom-instruments-toggle"}
+            type="button"
             onClick={() => setIsCustomInstrumentsOpen(true)}
-            className="px-3 py-1 bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-white text-[10px] font-black tracking-widest uppercase rounded-lg transition-all flex items-center gap-1 active:scale-95 shadow-md shadow-blue-950/50 cursor-pointer"
+            className="px-3 py-1.5 bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-white text-[10px] font-black tracking-widest uppercase rounded-lg transition-all flex items-center gap-1 active:scale-95 shadow-md shadow-blue-950/50 cursor-pointer"
           >
-            <Sparkles size={11} className="animate-pulse" />
-            <span>Play</span>
+            <Sparkles size={11} />
+            <span>Open</span>
           </button>
         </div>
 
-        {/* List of Saved instruments */}
         {savedCustomInstruments.length > 0 && (
-          <div className="flex flex-col gap-1.5 mt-1 pb-1 border-t border-slate-800/60 pt-2 bg-slate-950/40 p-2 rounded-xl border border-slate-800/50 max-h-[140px] overflow-y-auto">
-            <span className="text-[8px] font-bold tracking-widest text-indigo-400 uppercase">Saved Recorded Sound list</span>
+          <div className="flex flex-col gap-1.5 border-t border-slate-800/60 pt-2 bg-slate-950/50 p-2 rounded-xl border border-slate-800/50 max-h-[140px] overflow-y-auto">
+            <span className="text-[9px] font-bold tracking-widest text-indigo-400 uppercase font-mono">
+              Recorded Library ({savedCustomInstruments.length})
+            </span>
             <div className="flex flex-col gap-1">
               {savedCustomInstruments.map((inst) => (
-                <div key={inst.id} className="flex items-center justify-between gap-1.5 bg-slate-950/90 rounded-lg p-1.5 border border-slate-800/80">
+                <div key={inst.id} className="flex items-center justify-between gap-1.5 bg-slate-950 rounded-lg p-1.5 border border-slate-800">
                   <div className="flex flex-col truncate flex-1 select-none">
-                    <span className="text-[9px] font-bold text-slate-200 truncate">{inst.name}</span>
-                    <span className="text-[8px] text-slate-500 font-mono leading-none mt-0.5">{inst.duration.toFixed(1)}s Loop</span>
+                    <span className="text-[10px] font-bold text-slate-200 truncate">{inst.name}</span>
+                    <span className="text-[8px] text-slate-500 font-mono">{inst.duration.toFixed(1)}s</span>
                   </div>
                   <div className="flex items-center gap-1">
-                    {/* Playback preview of buffer */}
                     <button
+                      type="button"
                       title="Preview"
                       onClick={() => {
                         if (inst.buffer) {
-                          try {
-                            const ctx = engine.getContext();
-                            const source = ctx.createBufferSource();
-                            source.buffer = inst.buffer;
-                            const analyser = engine.getAnalyser();
-                            if (analyser) {
-                              source.connect(analyser);
-                            } else {
-                              source.connect(ctx.destination);
-                            }
-                            source.start(0);
-                          } catch (e) {
-                            console.error(e);
-                          }
+                          const ctx = engine.getContext();
+                          const source = ctx.createBufferSource();
+                          source.buffer = inst.buffer;
+                          const analyser = engine.getAnalyser();
+                          source.connect(analyser || ctx.destination);
+                          source.start(0);
                         }
                       }}
-                      className="p-1 rounded bg-slate-900 border border-slate-800 text-slate-400 hover:text-slate-100 transition-all hover:bg-slate-800 cursor-pointer"
+                      className="p-1 rounded bg-slate-900 border border-slate-800 text-slate-400 hover:text-white cursor-pointer"
                     >
-                      <Play size={9} fill="currentColor" />
+                      <Play size={10} fill="currentColor" />
                     </button>
-
-                    {/* Add directly to timeline */}
                     <button
+                      type="button"
                       title="Add loop to timeline"
                       onClick={() => {
-                        const timelineId = `${inst.id}-timeline-${Date.now()}`;
+                        const timelineId = `${inst.id}-tl-${Date.now()}`;
                         const copyClip: AudioClip = {
                           ...inst,
                           id: timelineId,
-                          startOffset: engine.getTimelineLength(clips),
+                          startOffset: 0,
+                          waveformPeaks: inst.waveformPeaks || engine.computeWaveformPeaks(inst.buffer),
                         };
-                        takeInteractionSnapshot();
-                        setClips([...clips, copyClip]);
+                        const nextClips = [...clips, copyClip];
+                        setClips(nextClips);
                         setSelectedClipId(timelineId);
-                        commitInteractionSnapshot();
+                        resyncLiveTimeline(nextClips);
                       }}
-                      className="px-1.5 py-0.5 bg-blue-600 hover:bg-blue-500 text-white text-[8px] font-black tracking-widest uppercase rounded transition-all cursor-pointer"
+                      className="px-1.5 py-0.5 bg-blue-600 hover:bg-blue-500 text-white text-[9px] font-bold uppercase rounded cursor-pointer"
                     >
                       + Add
                     </button>
-
-                    {/* Delete from saved list */}
                     <button
+                      type="button"
                       title="Delete recording"
-                      onClick={() => {
-                        setSavedCustomInstruments((prev) => prev.filter(item => item.id !== inst.id));
-                      }}
-                      className="p-1 rounded bg-slate-900 border border-slate-800 hover:bg-red-950/50 hover:border-red-900 text-slate-500 hover:text-red-400 transition-all cursor-pointer"
+                      onClick={() => setSavedCustomInstruments((prev) => prev.filter((item) => item.id !== inst.id))}
+                      className="p-1 rounded bg-slate-900 border border-slate-800 hover:border-rose-800 text-slate-500 hover:text-rose-400 cursor-pointer"
                     >
-                      <Trash2 size={9} />
+                      <Trash2 size={10} />
                     </button>
                   </div>
                 </div>
@@ -728,26 +1048,66 @@ export const EditorView: React.FC<EditorViewProps> = ({
 
         <button
           id={isDesktop ? "desktop-browse-instrument-trigger" : "browse-instrument-trigger"}
+          type="button"
           onClick={() => instrumentInputRef.current?.click()}
-          className="w-full py-2 bg-slate-800/80 border border-dashed border-slate-700 text-slate-300 hover:bg-slate-800 rounded-xl text-center text-[10px] font-semibold flex items-center justify-center gap-1.5 hover:text-white transition-colors cursor-pointer"
+          className="w-full py-2 bg-slate-800/80 border border-dashed border-slate-700 text-slate-300 hover:bg-slate-800 rounded-xl text-[10px] font-semibold flex items-center justify-center gap-1.5 hover:text-white transition-colors cursor-pointer"
         >
           <Upload size={12} />
-          <span>Select Instrument File</span>
+          <span>Save Instrument Sample</span>
         </button>
+      </div>
+
+      {/* Quick Studio Backing Loops */}
+      <div className="bg-slate-900 border border-slate-800 rounded-2xl p-3 flex flex-col gap-2">
+        <span className="text-[10px] font-bold tracking-widest text-slate-400 uppercase font-mono">
+          QUICK STUDIO LOOPS
+        </span>
+        <div className="grid grid-cols-2 gap-1.5">
+          {[
+            { label: "Sitar Drone", type: "Raga Drone", key: "drone" },
+            { label: "Tabla Beat", type: "Tabla Beat", key: "tabla" },
+            { label: "Punjabi Dhol", type: "Punjabi Dhol", key: "dhol" },
+            { label: "Sufi Flute", type: "Sufi Flute", key: "flute" },
+            { label: "Tanpura Drone", type: "Tanpura Drone", key: "drone" },
+            { label: "Lo-Fi Pad", type: "Lo-Fi Pad", key: "instrument" },
+            { label: "Trap 808 Beat", type: "Trap 808 Beat", key: "tabla" },
+            { label: "Guitar Chords", type: "Guitar Chords", key: "instrument" },
+            { label: "Piano Chords", type: "Piano Chords", key: "instrument" },
+          ].map((loop) => (
+            <button
+              key={loop.label}
+              type="button"
+              onClick={() => handleAddQuickLoop(loop.label, loop.type, loop.key)}
+              className="py-1.5 px-2 rounded-lg bg-slate-950/80 hover:bg-slate-800 border border-slate-800 hover:border-blue-500/50 text-[10px] font-semibold text-slate-300 hover:text-white transition-all text-left flex items-center justify-between cursor-pointer"
+            >
+              <span className="truncate">+ {loop.label}</span>
+            </button>
+          ))}
+          <button
+            type="button"
+            onClick={loadDefaultPresetLoops}
+            className="py-1.5 px-2 rounded-lg bg-blue-600/20 hover:bg-blue-600/30 border border-blue-500/40 text-[10px] font-bold text-blue-300 transition-all text-center cursor-pointer"
+          >
+            ✨ Full Demo
+          </button>
+        </div>
       </div>
 
       {/* Sound File Uploader */}
       <div className="bg-slate-900 border border-slate-800 rounded-2xl p-3 flex flex-col gap-2 justify-between">
         <div className="flex flex-col gap-1">
-          <span className="text-[10px] font-bold tracking-widest text-slate-500 uppercase">📤 IMPORT SOUND FILE</span>
-          <p className="text-[9px] text-slate-500">Upload your own .mp3, .wav or instrumentation file to edit.</p>
+          <span className="text-[10px] font-bold tracking-widest text-slate-400 uppercase font-mono">
+            IMPORT AUDIO FILE
+          </span>
+          <p className="text-[10px] text-slate-500">Upload .mp3, .wav, .m4a, .aac, .ogg or .flac tracks.</p>
         </div>
         <button
           id={isDesktop ? "desktop-browse-upload-trigger" : "browse-upload-trigger"}
+          type="button"
           onClick={() => fileInputRef.current?.click()}
-          className="w-full py-3 bg-blue-950/60 border border-dashed border-blue-800 text-blue-400 hover:bg-blue-950/90 rounded-xl text-center text-xs font-semibold flex flex-col items-center gap-1 cursor-pointer transition-colors"
+          className="w-full py-2.5 bg-blue-950/60 border border-dashed border-blue-700/80 text-blue-300 hover:bg-blue-950 rounded-xl text-center text-xs font-semibold flex items-center justify-center gap-2 cursor-pointer transition-colors"
         >
-          <Upload size={16} />
+          <Upload size={14} />
           <span>Select Audio File</span>
         </button>
       </div>
@@ -757,95 +1117,50 @@ export const EditorView: React.FC<EditorViewProps> = ({
   const renderPlayheadScrubber = (isDesktop = false) => (
     <div
       id={isDesktop ? "desktop-playhead-scrub-section" : "playhead-scrub-section"}
-      className="bg-slate-900 border border-slate-800 rounded-2xl p-3.5 flex flex-col gap-2.5 shadow-md"
+      className="bg-slate-900 border border-slate-800 rounded-2xl p-3.5 flex flex-col gap-2 shadow-md"
     >
       <div className="flex items-center justify-between text-[11px] font-mono">
         <div className="flex items-center gap-2">
           <Sliders size={13} className="text-blue-500" />
-          <span className="font-bold text-slate-300 tracking-wider uppercase">
-            SCRUB TIMELINE PLAYHEAD
-          </span>
+          <span className="font-bold text-slate-300 tracking-wider uppercase">TIMELINE SCRUBBER</span>
         </div>
-        <div className="flex items-center gap-2.5">
-          <span className="text-[10px] text-slate-500 font-mono hidden sm:inline uppercase">
-            {isPlaying ? "Live Analysis" : "Scrub Ready"}
-          </span>
-          <span className="text-blue-400 font-bold font-mono text-xs bg-slate-950 px-2.5 py-0.5 rounded-lg border border-slate-800">
-            {playhead.toFixed(2)}s <span className="text-slate-500 font-normal">/ {timelineLength.toFixed(1)}s</span>
-          </span>
-        </div>
+        <span className="text-blue-400 font-bold font-mono text-xs bg-slate-950 px-2.5 py-0.5 rounded-lg border border-slate-800">
+          {playhead.toFixed(2)}s <span className="text-slate-500 font-normal">/ {timelineLength.toFixed(1)}s</span>
+        </span>
       </div>
 
-      {/* Scrub range slider */}
-      <div className="relative flex items-center py-0.5">
-        <input
-          id={isDesktop ? "desktop-playhead-scrub" : "playhead-scrub-timeline"}
-          type="range"
-          min="0"
-          max={timelineLength}
-          step="0.05"
-          value={playhead}
-          onChange={(e) => {
-            const val = parseFloat(e.target.value);
-            setPlayhead(val);
-            if (isPlaying) {
-              engine.playTimeline(
-                clips,
-                equalizer,
-                dynamicAudio,
-                voiceSettings,
-                (currentPos) => {
-                  setPlayhead(Math.min(timelineLength, currentPos));
-                },
-                () => {
-                  setIsPlaying(false);
-                  setPlayhead(0);
-                },
-                val
-              );
-            }
-          }}
-          className="w-full h-2.5 bg-slate-950 rounded-full appearance-none cursor-pointer accent-blue-500 focus:outline-none"
-        />
-      </div>
+      <input
+        id={isDesktop ? "desktop-playhead-scrub" : "playhead-scrub-timeline"}
+        type="range"
+        min="0"
+        max={timelineLength}
+        step="0.05"
+        value={playhead}
+        onChange={(e) => {
+          const val = parseFloat(e.target.value);
+          setPlayhead(val);
+          if (isPlaying) {
+            resyncLiveTimeline(clips, val);
+          }
+        }}
+        className="w-full h-2 bg-slate-950 rounded-full appearance-none cursor-pointer accent-blue-500"
+      />
 
-      {/* Quick Marker Cues / Timestamps */}
-      <div className="flex justify-between items-center text-[9px] font-mono text-slate-500 px-1 select-none">
-        <button
-          type="button"
-          className="cursor-pointer hover:text-blue-400 transition-colors"
-          onClick={() => setPlayhead(0)}
-        >
-          0.0s (Start)
-        </button>
-        <button
-          type="button"
-          className="cursor-pointer hover:text-blue-400 transition-colors"
-          onClick={() => setPlayhead(timelineLength * 0.25)}
-        >
-          {(timelineLength * 0.25).toFixed(1)}s
-        </button>
-        <button
-          type="button"
-          className="cursor-pointer hover:text-blue-400 transition-colors"
-          onClick={() => setPlayhead(timelineLength * 0.5)}
-        >
-          {(timelineLength * 0.5).toFixed(1)}s
-        </button>
-        <button
-          type="button"
-          className="cursor-pointer hover:text-blue-400 transition-colors"
-          onClick={() => setPlayhead(timelineLength * 0.75)}
-        >
-          {(timelineLength * 0.75).toFixed(1)}s
-        </button>
-        <button
-          type="button"
-          className="cursor-pointer hover:text-blue-400 transition-colors"
-          onClick={() => setPlayhead(timelineLength)}
-        >
-          {timelineLength.toFixed(1)}s (End)
-        </button>
+      <div className="flex justify-between items-center text-[9px] font-mono text-slate-500 px-0.5 select-none">
+        {[0, 0.25, 0.5, 0.75, 1].map((frac) => (
+          <button
+            key={frac}
+            type="button"
+            className="cursor-pointer hover:text-blue-400 transition-colors"
+            onClick={() => {
+              const target = timelineLength * frac;
+              setPlayhead(target);
+              if (isPlaying) resyncLiveTimeline(clips, target);
+            }}
+          >
+            {(timelineLength * frac).toFixed(1)}s
+          </button>
+        ))}
       </div>
     </div>
   );
@@ -853,228 +1168,638 @@ export const EditorView: React.FC<EditorViewProps> = ({
   const renderTransportControls = (isDesktop = false) => (
     <div
       id={isDesktop ? "desktop-control-panel-bar" : "control-panel-bar"}
-      className="bg-slate-900 border border-slate-800 rounded-2xl p-3 flex items-center justify-between gap-3 shadow-md shrink-0"
+      className="bg-slate-900 border border-slate-800 rounded-2xl p-3 flex flex-wrap items-center justify-between gap-3 shadow-md shrink-0"
     >
       <div className="flex items-center gap-2">
         <button
           id={isDesktop ? "desktop-transport-play-btn" : "transport-play-btn"}
+          type="button"
           onClick={handleTogglePlay}
           className={`p-3 rounded-full flex items-center justify-center transition-all cursor-pointer ${
-            isPlaying 
-              ? "bg-amber-500 text-slate-950 hover:bg-amber-400 shadow-md shadow-amber-900/40" 
+            isPlaying
+              ? "bg-amber-500 text-slate-950 hover:bg-amber-400 shadow-md shadow-amber-900/40"
               : "bg-blue-600 text-white hover:bg-blue-500 shadow-md shadow-blue-900/40"
           }`}
           title={isPlaying ? "Pause Timeline (Space)" : "Play Timeline (Space)"}
         >
-          {isPlaying ? <Square size={18} fill="currentColor" /> : <Play size={18} fill="currentColor" className="ml-0.5" />}
+          {isPlaying ? <Square size={17} fill="currentColor" /> : <Play size={17} fill="currentColor" className="ml-0.5" />}
         </button>
 
         <button
           id={isDesktop ? "desktop-transport-stop-btn" : "transport-stop-btn"}
+          type="button"
           onClick={handleStop}
-          className="p-3 rounded-full bg-slate-800 hover:bg-slate-700 text-slate-300 flex items-center justify-center cursor-pointer transition-colors"
-          title="Stop & Reset to Start"
+          className="p-2.5 rounded-full bg-slate-800 hover:bg-slate-700 text-slate-300 flex items-center justify-center cursor-pointer transition-colors"
+          title="Stop & Rewind"
         >
-          <ListRestart size={18} />
+          <ListRestart size={17} />
         </button>
 
-        <div className="w-[1px] h-8 bg-slate-800 self-center mx-1"></div>
+        <button
+          type="button"
+          onClick={() => {
+            const nextLoop = !loopPlayback;
+            setLoopPlayback(nextLoop);
+            if (isPlaying) resyncLiveTimeline(clips, undefined, nextLoop);
+          }}
+          title={loopPlayback ? "Loop Playback ON" : "Loop Playback OFF"}
+          className={`p-2.5 rounded-full border flex items-center justify-center cursor-pointer transition-all ${
+            loopPlayback
+              ? "bg-indigo-600/30 border-indigo-500 text-indigo-300"
+              : "bg-slate-800 border-slate-700 text-slate-400 hover:text-white"
+          }`}
+        >
+          <Repeat size={15} />
+        </button>
+
+        <div className="w-[1px] h-7 bg-slate-800 mx-0.5" />
 
         <button
           id={isDesktop ? "desktop-history-undo-btn" : "history-undo-btn"}
-          onClick={undo}
+          type="button"
+          onClick={handleUndo}
           disabled={!canUndo}
-          title={canUndo ? "Undo last action" : "Nothing to undo"}
-          className={`p-3 rounded-full flex items-center justify-center transition-all ${
-            canUndo
-              ? "bg-slate-800 text-slate-100 hover:bg-slate-700 hover:text-white cursor-pointer" 
-              : "bg-slate-900/50 text-slate-600 cursor-not-allowed"
+          title={canUndo ? "Undo (Ctrl+Z)" : "Nothing to undo"}
+          className={`p-2.5 rounded-full flex items-center justify-center transition-all ${
+            canUndo ? "bg-slate-800 text-slate-100 hover:bg-slate-700 cursor-pointer" : "bg-slate-950/60 text-slate-600 cursor-not-allowed"
           }`}
         >
-          <Undo2 size={18} />
+          <Undo2 size={16} />
         </button>
 
         <button
           id={isDesktop ? "desktop-history-redo-btn" : "history-redo-btn"}
-          onClick={redo}
+          type="button"
+          onClick={handleRedo}
           disabled={!canRedo}
-          title={canRedo ? "Redo action" : "Nothing to redo"}
-          className={`p-3 rounded-full flex items-center justify-center transition-all ${
-            canRedo
-              ? "bg-slate-800 text-slate-100 hover:bg-slate-700 hover:text-white cursor-pointer" 
-              : "bg-slate-900/50 text-slate-600 cursor-not-allowed"
+          title={canRedo ? "Redo (Ctrl+Y)" : "Nothing to redo"}
+          className={`p-2.5 rounded-full flex items-center justify-center transition-all ${
+            canRedo ? "bg-slate-800 text-slate-100 hover:bg-slate-700 cursor-pointer" : "bg-slate-950/60 text-slate-600 cursor-not-allowed"
           }`}
         >
-          <Redo2 size={18} />
+          <Redo2 size={16} />
         </button>
       </div>
 
-      <div className="flex items-center gap-3">
-        {isDesktop && (
-          <div className="hidden sm:flex items-center gap-1.5 bg-slate-950 px-3 py-1.5 rounded-xl border border-slate-800 font-mono text-xs">
-            <Clock size={13} className="text-blue-500" />
-            <span className="text-blue-400 font-bold">{playhead.toFixed(2)}s</span>
-            <span className="text-slate-600">/</span>
-            <span className="text-slate-400">{timelineLength.toFixed(1)}s</span>
+      {/* Metronome & Master Volume */}
+      <div className="flex items-center gap-3 flex-wrap">
+        <div className="flex items-center gap-1.5 bg-slate-950 px-2.5 py-1 rounded-xl border border-slate-800 text-[10px] font-mono">
+          <button
+            type="button"
+            onClick={() => setMetronomeOn((m) => !m)}
+            className={`px-2 py-0.5 rounded-md font-bold cursor-pointer transition-colors ${
+              metronomeOn ? "bg-emerald-600 text-white" : "bg-slate-800 text-slate-400 hover:text-white"
+            }`}
+            title="Toggle studio metronome click"
+          >
+            {metronomeOn ? "CLICK ON" : "CLICK"}
+          </button>
+          <input
+            type="number"
+            min={50}
+            max={200}
+            value={bpm}
+            onChange={(e) => setBpm(Math.max(50, Math.min(200, Number(e.target.value) || 110)))}
+            aria-label="Metronome BPM"
+            className="w-10 bg-transparent text-blue-400 font-bold text-center focus:outline-none"
+          />
+          <span className="text-slate-500">BPM</span>
+        </div>
+
+        <div className="hidden sm:flex items-center gap-2 bg-slate-950 px-2.5 py-1.5 rounded-xl border border-slate-800">
+          <Volume2 size={13} className="text-blue-400 shrink-0" />
+          <input
+            type="range"
+            min="0"
+            max="1.5"
+            step="0.05"
+            value={masterVolume}
+            onChange={(e) => {
+              const v = parseFloat(e.target.value);
+              setMasterVolume(v);
+              engine.setMasterVolume(v);
+            }}
+            aria-label="Master Volume"
+            className="w-16 h-1.5 accent-blue-500 cursor-pointer"
+          />
+          <span className="text-[10px] font-mono text-slate-300 w-8 text-right">{Math.round(masterVolume * 100)}%</span>
+        </div>
+      </div>
+    </div>
+  );
+
+  const renderTimeline = (isDesktop = false) => {
+    const playheadPct = Math.min(100, Math.max(0, (playhead / timelineLength) * 100));
+    const tickCount = Math.max(4, Math.min(16, Math.round(timelineLength / 2)));
+
+    return (
+      <div
+        id={isDesktop ? "desktop-tracks-timeline-section" : "tracks-timeline-section"}
+        className="bg-slate-900/90 border border-slate-800/80 rounded-2xl p-4 flex flex-col gap-3 shadow-md"
+      >
+        <div className="flex items-center justify-between border-b border-slate-800/60 pb-2 gap-2 flex-wrap">
+          <span className="text-xs font-bold tracking-widest text-slate-300 flex items-center gap-1.5 uppercase font-mono">
+            <Activity size={13} className="text-blue-500" />
+            TIMELINE TRACK LAYERS ({clips.length})
+          </span>
+          <div className="flex items-center gap-2 flex-wrap">
+            {clips.length > 0 && (
+              <>
+                <select
+                  value={snapGridSec}
+                  onChange={(e) => setSnapGridSec(parseFloat(e.target.value))}
+                  aria-label="Snap grid"
+                  className="bg-slate-950 border border-slate-800 rounded-lg px-2 py-0.5 text-[10px] font-mono text-slate-300 cursor-pointer"
+                  title="Snap clips when dragging"
+                >
+                  <option value={0}>Snap: Free</option>
+                  <option value={0.25}>Snap: 0.25s</option>
+                  <option value={0.5}>Snap: 0.5s</option>
+                  <option value={1.0}>Snap: 1.0s</option>
+                </select>
+                <div className="flex items-center gap-1 bg-slate-950 px-2 py-0.5 rounded-lg border border-slate-800 text-[10px] font-mono">
+                  <button
+                    type="button"
+                    onClick={() => setTimelineZoom((z) => Math.max(1, Number((z - 0.5).toFixed(1))))}
+                    className="text-slate-400 hover:text-white p-0.5 cursor-pointer"
+                    title="Zoom out timeline"
+                  >
+                    <ZoomOut size={12} />
+                  </button>
+                  <span className="text-blue-400 font-bold px-1">{timelineZoom}x</span>
+                  <button
+                    type="button"
+                    onClick={() => setTimelineZoom((z) => Math.min(3, Number((z + 0.5).toFixed(1))))}
+                    className="text-slate-400 hover:text-white p-0.5 cursor-pointer"
+                    title="Zoom in timeline"
+                  >
+                    <ZoomIn size={12} />
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+
+        {clips.length === 0 ? (
+          <div className="py-6 px-4 text-center flex flex-col gap-4 items-center border border-dashed border-slate-800 rounded-2xl bg-slate-950/60">
+            <div className="w-12 h-12 rounded-2xl bg-blue-600/15 border border-blue-500/30 flex items-center justify-center text-blue-400">
+              <Disc3 size={24} />
+            </div>
+            <div className="flex flex-col gap-1 max-w-md">
+              <h3 className="text-sm font-bold text-slate-100">Welcome to Music &amp; Song Studio</h3>
+              <p className="text-xs text-slate-400 leading-relaxed">
+                Start creating right away — load a 4-track fusion demo, record your voice, play 65+ virtual instruments, or import any audio file.
+              </p>
+            </div>
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 w-full max-w-2xl">
+              <button
+                type="button"
+                onClick={loadDefaultPresetLoops}
+                className="p-3 rounded-xl bg-gradient-to-br from-blue-600/25 to-indigo-600/25 hover:from-blue-600/40 hover:to-indigo-600/40 border border-blue-500/40 text-left flex flex-col gap-1 cursor-pointer transition-all"
+              >
+                <Wand2 size={16} className="text-blue-400" />
+                <span className="text-xs font-bold text-white">Demo Fusion</span>
+                <span className="text-[10px] text-slate-400">4 instant pro tracks</span>
+              </button>
+              <button
+                type="button"
+                onClick={toggleMicRecording}
+                className="p-3 rounded-xl bg-pink-600/15 hover:bg-pink-600/25 border border-pink-500/30 text-left flex flex-col gap-1 cursor-pointer transition-all"
+              >
+                <Mic size={16} className="text-pink-400" />
+                <span className="text-xs font-bold text-white">Record Mic</span>
+                <span className="text-[10px] text-slate-400">Vocals &amp; acoustics</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setIsCustomInstrumentsOpen(true)}
+                className="p-3 rounded-xl bg-violet-600/15 hover:bg-violet-600/25 border border-violet-500/30 text-left flex flex-col gap-1 cursor-pointer transition-all"
+              >
+                <Sparkles size={16} className="text-violet-400" />
+                <span className="text-xs font-bold text-white">65+ Synths</span>
+                <span className="text-[10px] text-slate-400">Piano, Sitar, 808s</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                className="p-3 rounded-xl bg-emerald-600/15 hover:bg-emerald-600/25 border border-emerald-500/30 text-left flex flex-col gap-1 cursor-pointer transition-all"
+              >
+                <Upload size={16} className="text-emerald-400" />
+                <span className="text-xs font-bold text-white">Import Audio</span>
+                <span className="text-[10px] text-slate-400">MP3, WAV, AAC, M4A</span>
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="overflow-x-auto pb-1">
+            <div style={{ width: `${timelineZoom * 100}%`, minWidth: "100%" }} className="relative flex flex-col gap-2">
+              <div
+                onClick={(e) => {
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+                  const nextPos = Number((ratio * timelineLength).toFixed(2));
+                  setPlayhead(nextPos);
+                  if (isPlaying) resyncLiveTimeline(clips, nextPos);
+                }}
+                className="h-6 bg-slate-950 rounded-lg border border-slate-800 relative flex items-center justify-between px-2 text-[9px] font-mono text-slate-500 cursor-pointer select-none"
+                title="Click to jump playhead"
+              >
+                {Array.from({ length: tickCount + 1 }).map((_, idx) => {
+                  const sec = (timelineLength * idx) / tickCount;
+                  return <span key={idx}>{sec.toFixed(1)}s</span>;
+                })}
+              </div>
+
+              <div
+                id={isDesktop ? "desktop-timeline-tracks-scroller" : "timeline-tracks-scroller"}
+                className={`relative flex flex-col gap-2 overflow-y-auto p-1 ${isDesktop ? "max-h-[360px]" : "max-h-60"}`}
+              >
+                <div
+                  style={{ left: `${playheadPct}%` }}
+                  className="pointer-events-none absolute top-0 bottom-0 w-0.5 bg-sky-400 shadow-[0_0_8px_rgba(56,189,248,0.8)] z-30"
+                >
+                  <div className="w-2.5 h-2.5 -ml-1 rounded-full bg-sky-400 border border-slate-950" />
+                </div>
+
+                {clips.map((clip) => {
+                  const startPct = (clip.startOffset / timelineLength) * 100;
+                  const durationPct = ((clip.durationInCut / clip.speed) / timelineLength) * 100;
+                  const isSelected = selectedClipId === clip.id;
+                  const theme = getTrackTheme(clip.trackId, isSelected);
+                  const audible = isClipAudible(clip, clips);
+                  const peaks = clip.waveformPeaks || [];
+
+                  return (
+                    <div
+                      key={clip.id}
+                      id={`track-wrapper-${clip.id}`}
+                      className={`relative h-16 bg-slate-950/90 rounded-xl border p-1 overflow-hidden transition-opacity ${
+                        isSelected ? "border-blue-500/50" : "border-slate-800/70"
+                      } ${!audible ? "opacity-45" : "opacity-100"}`}
+                    >
+                      <div className="absolute left-2 top-1 right-2 flex justify-between items-center text-[9px] font-bold tracking-wider select-none z-20 pointer-events-none">
+                        <span className="truncate max-w-[180px] text-slate-400 uppercase font-mono">
+                          {clip.name} {clip.reversed ? "• REV" : ""}
+                        </span>
+                        <div className="flex items-center gap-1 pointer-events-auto">
+                          <span className="font-mono text-slate-500 mr-1">
+                            {(clip.durationInCut / clip.speed).toFixed(1)}s
+                          </span>
+                          <button
+                            type="button"
+                            onClick={(ev) => {
+                              ev.stopPropagation();
+                              toggleClipMute(clip.id);
+                            }}
+                            className={`px-1.5 py-0.2 rounded text-[8px] font-mono font-black border cursor-pointer ${
+                              clip.muted
+                                ? "bg-rose-600 border-rose-500 text-white"
+                                : "bg-slate-900 border-slate-700 text-slate-400 hover:text-white"
+                            }`}
+                            title="Mute layer (Instant)"
+                          >
+                            M
+                          </button>
+                          <button
+                            type="button"
+                            onClick={(ev) => {
+                              ev.stopPropagation();
+                              toggleClipSolo(clip.id);
+                            }}
+                            className={`px-1.5 py-0.2 rounded text-[8px] font-mono font-black border cursor-pointer ${
+                              clip.solo
+                                ? "bg-amber-500 border-amber-400 text-slate-950"
+                                : "bg-slate-900 border-slate-700 text-slate-400 hover:text-white"
+                            }`}
+                            title="Solo layer (Instant)"
+                          >
+                            S
+                          </button>
+                        </div>
+                      </div>
+
+                      <div
+                        id={`clip-block-${clip.id}`}
+                        onPointerDown={(e) => {
+                          const wrapper = e.currentTarget.parentElement as HTMLDivElement | null;
+                          startClipDrag(e, clip, wrapper);
+                        }}
+                        style={{
+                          left: `${startPct}%`,
+                          width: `${Math.max(8, durationPct)}%`,
+                        }}
+                        className={`absolute top-5 bottom-1 rounded-lg border flex items-center justify-between px-2 cursor-grab active:cursor-grabbing transition-colors z-10 overflow-hidden select-none ${theme.bg} ${theme.border}`}
+                      >
+                        {peaks.length > 0 && (
+                          <div className="absolute inset-0 flex items-center gap-[1px] px-1 opacity-45 pointer-events-none">
+                            {peaks.map((pk, idx) => (
+                              <div key={idx} style={{ height: `${Math.round(pk * 85)}%` }} className={`flex-1 rounded-full ${theme.bar}`} />
+                            ))}
+                          </div>
+                        )}
+
+                        <div className="relative z-10 flex items-center gap-1.5 truncate">
+                          <Music size={11} className={theme.badge} />
+                          <span className={`text-[10px] font-bold truncate drop-shadow ${theme.badge}`}>{clip.name}</span>
+                        </div>
+
+                        <div className="relative z-10 flex items-center gap-1.5 text-[9px] font-mono text-slate-200/80 shrink-0 bg-slate-950/60 px-1.5 py-0.5 rounded">
+                          <span>{Math.round((clip.volume ?? 1) * 100)}%</span>
+                          <span>•</span>
+                          <span>{clip.speed.toFixed(1)}x</span>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
           </div>
         )}
-        <div className="text-right flex flex-col items-end">
-          <span className="text-[9px] font-mono text-slate-500 tracking-wider uppercase">STATUS</span>
-          <span className={`text-xs font-mono font-bold flex items-center gap-1.5 ${isPlaying ? "text-emerald-400 animate-pulse" : "text-blue-400"}`}>
-            <span className={`w-1.5 h-1.5 rounded-full ${isPlaying ? "bg-emerald-400 animate-ping" : "bg-slate-600"}`}></span>
-            {isPlaying ? "LIVE PLAYING" : "STANDBY"}
-          </span>
-        </div>
-      </div>
-    </div>
-  );
 
-  const renderTimeline = (isDesktop = false) => (
-    <div id={isDesktop ? "desktop-tracks-timeline-section" : "tracks-timeline-section"} className="bg-slate-900/90 border border-slate-800/80 rounded-2xl p-4 flex flex-col gap-3 shadow-md">
-      <div className="flex items-center justify-between border-b border-slate-800/60 pb-2">
-        <span className="text-xs font-bold tracking-widest text-slate-400 flex items-center gap-1.5 uppercase font-mono">
-          <Activity size={13} className="text-blue-500" />
-          TIMELINE TRACK LAYERS ({clips.length})
-        </span>
-        <span className="text-[10px] text-slate-500 font-mono">Click clip to inspect & trim</span>
-      </div>
-
-      {clips.length === 0 ? (
-        <div className="py-10 text-center text-xs text-slate-500 flex flex-col gap-2 items-center border border-dashed border-slate-850 rounded-xl bg-slate-950/40">
-          <Music size={24} className="text-slate-700" />
-          <span>No audio track layers added yet.</span>
-          <span className="text-[10px] text-slate-600">Import an audio file or select virtual instruments to begin editing.</span>
-        </div>
-      ) : (
-        <div id={isDesktop ? "desktop-timeline-tracks-scroller" : "timeline-tracks-scroller"} className={`flex flex-col gap-2.5 overflow-y-auto scrollbar-thin scrollbar-thumb-slate-800 p-1 ${isDesktop ? "max-h-[380px]" : "max-h-56"}`}>
-          {clips.map((clip) => {
-            const startPct = (clip.startOffset / timelineLength) * 100;
-            const durationPct = ((clip.durationInCut / clip.speed) / timelineLength) * 100;
-            const isSelected = selectedClipId === clip.id;
-
-            return (
-              <div 
-                key={clip.id} 
-                id={`track-wrapper-${clip.id}`}
-                className="relative h-14 bg-slate-950/80 rounded-xl border border-slate-800/60 p-1 overflow-hidden"
-              >
-                {/* Backdrop track row label */}
-                <div className="absolute left-2.5 top-1 right-2.5 flex justify-between items-center text-[8px] font-bold uppercase tracking-wider text-slate-500 select-none z-0">
-                  <span className="truncate max-w-[200px]">{clip.name}</span>
-                  <span className="font-mono">{((clip.durationInCut / clip.speed)).toFixed(1)}s</span>
-                </div>
-
-                {/* Render Clip block */}
-                <div
-                  id={`clip-block-${clip.id}`}
-                  onClick={() => setSelectedClipId(clip.id)}
-                  style={{
-                    left: `${startPct}%`,
-                    width: `${Math.max(10, durationPct)}%`,
-                  }}
-                  className={`absolute top-5 bottom-1 rounded-lg border flex items-center justify-between px-2 cursor-pointer transition-all z-10 ${
-                    isSelected
-                      ? "bg-blue-600/30 border-blue-500 shadow-lg shadow-blue-950 text-blue-200"
-                      : "bg-slate-800/80 border-slate-700 hover:bg-slate-700/80 text-slate-400"
+        {/* Selected Clip Inspector */}
+        {selectedClipDetails && (
+          <div id="clip-editing-subpanel" className="bg-slate-950/90 border border-slate-800 p-3.5 rounded-xl flex flex-col gap-3 font-sans mt-1">
+            <div className="flex items-center justify-between border-b border-slate-800/80 pb-2 gap-2 flex-wrap">
+              <div className="flex items-center gap-2 flex-1 min-w-[160px]">
+                <span className="text-[10px] font-mono font-bold text-blue-400 uppercase shrink-0">LAYER:</span>
+                <input
+                  type="text"
+                  value={selectedClipDetails.name}
+                  onFocus={takeInteractionSnapshot}
+                  onBlur={commitInteractionSnapshot}
+                  onChange={(e) => updateSelectedClip({ name: e.target.value }, "none")}
+                  className="bg-slate-900 border border-slate-800 rounded-lg px-2 py-1 text-xs font-semibold text-white focus:outline-none focus:border-blue-500 w-full max-w-[210px]"
+                />
+              </div>
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <button
+                  type="button"
+                  onClick={handleReverseSelected}
+                  className={`px-2 py-1 rounded-lg border flex items-center gap-1 text-[11px] font-semibold cursor-pointer ${
+                    selectedClipDetails.reversed
+                      ? "bg-amber-600/25 border-amber-500 text-amber-300"
+                      : "bg-slate-900 border-slate-800 text-slate-300 hover:text-white"
                   }`}
+                  title="Reverse audio playback"
                 >
-                  <div className="flex items-center gap-1.5 truncate">
-                    <Music size={11} className={isSelected ? "text-blue-400 animate-pulse" : "text-slate-500"} />
-                    <span className="text-[10px] font-semibold truncate">{clip.name}</span>
-                  </div>
+                  <ArrowLeftRight size={12} /> Reverse
+                </button>
+                <button
+                  type="button"
+                  onClick={handleDuplicateSelected}
+                  className="text-blue-400 hover:text-blue-300 px-2 py-1 rounded-lg bg-slate-900 border border-slate-800 flex items-center gap-1 text-[11px] font-semibold cursor-pointer"
+                >
+                  <Copy size={12} /> Duplicate
+                </button>
+                <button
+                  id="clip-delete-btn"
+                  type="button"
+                  onClick={handleDeleteSelected}
+                  className="text-rose-400 hover:text-rose-300 px-2 py-1 rounded-lg bg-rose-950/30 border border-rose-900/40 flex items-center gap-1 text-[11px] font-semibold cursor-pointer"
+                >
+                  <Trash2 size={12} /> Delete
+                </button>
+              </div>
+            </div>
 
-                  <div className="flex items-center gap-1 text-[9px] font-mono text-slate-500 shrink-0">
-                    <span>{clip.speed.toFixed(1)}x</span>
-                  </div>
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+              {/* Start Offset */}
+              <div className="flex flex-col gap-1">
+                <span className="text-[10px] text-slate-400 font-mono flex justify-between">
+                  <span>START TIME</span>
+                  <span className="text-blue-400 font-bold">{selectedClipDetails.startOffset.toFixed(1)}s</span>
+                </span>
+                <input
+                  id="clip-offset-input-range"
+                  type="range"
+                  min="0"
+                  max={Math.max(12.0, timelineLength + 2)}
+                  step="0.1"
+                  value={selectedClipDetails.startOffset}
+                  onMouseDown={takeInteractionSnapshot}
+                  onTouchStart={takeInteractionSnapshot}
+                  onMouseUp={commitInteractionSnapshot}
+                  onTouchEnd={commitInteractionSnapshot}
+                  onChange={(e) => updateSelectedClip({ startOffset: Math.max(0, parseFloat(e.target.value)) }, "resync")}
+                  className="w-full accent-blue-500 h-1.5 rounded bg-slate-900 cursor-pointer"
+                />
+              </div>
+
+              {/* Speed */}
+              <div className="flex flex-col gap-1">
+                <span className="text-[10px] text-slate-400 font-mono flex justify-between">
+                  <span>SPEED</span>
+                  <span className="text-blue-400 font-bold">{selectedClipDetails.speed.toFixed(2)}x</span>
+                </span>
+                <input
+                  id="clip-speed-input-range"
+                  type="range"
+                  min="0.5"
+                  max="2.0"
+                  step="0.05"
+                  value={selectedClipDetails.speed}
+                  onMouseDown={takeInteractionSnapshot}
+                  onTouchStart={takeInteractionSnapshot}
+                  onMouseUp={() => {
+                    commitInteractionSnapshot();
+                    if (isPlaying) resyncLiveTimeline(clips);
+                  }}
+                  onTouchEnd={() => {
+                    commitInteractionSnapshot();
+                    if (isPlaying) resyncLiveTimeline(clips);
+                  }}
+                  onChange={(e) => updateSelectedClip({ speed: parseFloat(e.target.value) }, "inplace")}
+                  className="w-full accent-blue-500 h-1.5 rounded bg-slate-900 cursor-pointer"
+                />
+              </div>
+
+              {/* Pitch Semitones */}
+              <div className="flex flex-col gap-1">
+                <span className="text-[10px] text-slate-400 font-mono flex justify-between">
+                  <span>PITCH</span>
+                  <span className="text-indigo-400 font-bold">
+                    {Math.round((selectedClipDetails.pitchCents || 0) / 100) > 0
+                      ? `+${Math.round((selectedClipDetails.pitchCents || 0) / 100)}`
+                      : Math.round((selectedClipDetails.pitchCents || 0) / 100)}{" "}
+                    st
+                  </span>
+                </span>
+                <input
+                  type="range"
+                  min="-1200"
+                  max="1200"
+                  step="100"
+                  value={selectedClipDetails.pitchCents || 0}
+                  onMouseDown={takeInteractionSnapshot}
+                  onTouchStart={takeInteractionSnapshot}
+                  onMouseUp={commitInteractionSnapshot}
+                  onTouchEnd={commitInteractionSnapshot}
+                  onChange={(e) => updateSelectedClip({ pitchCents: parseInt(e.target.value, 10) }, "inplace")}
+                  className="w-full accent-indigo-500 h-1.5 rounded bg-slate-900 cursor-pointer"
+                />
+              </div>
+
+              {/* Track Volume */}
+              <div className="flex flex-col gap-1">
+                <span className="text-[10px] text-slate-400 font-mono flex justify-between">
+                  <span>TRACK VOL</span>
+                  <span className="text-emerald-400 font-bold">{Math.round((selectedClipDetails.volume ?? 1) * 100)}%</span>
+                </span>
+                <input
+                  type="range"
+                  min="0"
+                  max="1.5"
+                  step="0.05"
+                  value={selectedClipDetails.volume ?? 1}
+                  onMouseDown={takeInteractionSnapshot}
+                  onTouchStart={takeInteractionSnapshot}
+                  onMouseUp={commitInteractionSnapshot}
+                  onTouchEnd={commitInteractionSnapshot}
+                  onChange={(e) => updateSelectedClip({ volume: parseFloat(e.target.value) }, "inplace")}
+                  className="w-full accent-emerald-500 h-1.5 rounded bg-slate-900 cursor-pointer"
+                />
+              </div>
+
+              {/* Stereo Pan */}
+              <div className="flex flex-col gap-1">
+                <span className="text-[10px] text-slate-400 font-mono flex justify-between">
+                  <span>PAN (L / R)</span>
+                  <span className="text-sky-400 font-bold">
+                    {(selectedClipDetails.pan ?? 0) === 0
+                      ? "Center"
+                      : (selectedClipDetails.pan ?? 0) < 0
+                        ? `L ${Math.abs(Math.round((selectedClipDetails.pan ?? 0) * 100))}%`
+                        : `R ${Math.round((selectedClipDetails.pan ?? 0) * 100)}%`}
+                  </span>
+                </span>
+                <input
+                  type="range"
+                  min="-1"
+                  max="1"
+                  step="0.05"
+                  value={selectedClipDetails.pan ?? 0}
+                  onMouseDown={takeInteractionSnapshot}
+                  onTouchStart={takeInteractionSnapshot}
+                  onMouseUp={commitInteractionSnapshot}
+                  onTouchEnd={commitInteractionSnapshot}
+                  onChange={(e) => updateSelectedClip({ pan: parseFloat(e.target.value) }, "inplace")}
+                  className="w-full accent-sky-400 h-1.5 rounded bg-slate-900 cursor-pointer"
+                />
+              </div>
+
+              {/* Trim Start */}
+              <div className="flex flex-col gap-1">
+                <span className="text-[10px] text-slate-400 font-mono flex justify-between">
+                  <span>TRIM START</span>
+                  <span className="text-blue-400 font-bold">{selectedClipDetails.startInCut.toFixed(1)}s</span>
+                </span>
+                <input
+                  type="range"
+                  min="0"
+                  max={Math.max(0, selectedClipDetails.duration - 0.5)}
+                  step="0.1"
+                  value={selectedClipDetails.startInCut}
+                  onMouseDown={takeInteractionSnapshot}
+                  onTouchStart={takeInteractionSnapshot}
+                  onMouseUp={commitInteractionSnapshot}
+                  onTouchEnd={commitInteractionSnapshot}
+                  onChange={(e) => {
+                    const nextStartInCut = parseFloat(e.target.value);
+                    const maxDur = Math.max(0.5, selectedClipDetails.duration - nextStartInCut);
+                    updateSelectedClip(
+                      {
+                        startInCut: nextStartInCut,
+                        durationInCut: Math.min(selectedClipDetails.durationInCut, maxDur),
+                      },
+                      "resync"
+                    );
+                  }}
+                  className="w-full accent-blue-500 h-1.5 rounded bg-slate-900 cursor-pointer"
+                />
+              </div>
+
+              {/* Trim Length */}
+              <div className="flex flex-col gap-1">
+                <span className="text-[10px] text-slate-400 font-mono flex justify-between">
+                  <span>CLIP LENGTH</span>
+                  <span className="text-blue-400 font-bold">{selectedClipDetails.durationInCut.toFixed(1)}s</span>
+                </span>
+                <input
+                  type="range"
+                  min="0.5"
+                  max={Math.max(0.5, selectedClipDetails.duration - selectedClipDetails.startInCut)}
+                  step="0.1"
+                  value={selectedClipDetails.durationInCut}
+                  onMouseDown={takeInteractionSnapshot}
+                  onTouchStart={takeInteractionSnapshot}
+                  onMouseUp={commitInteractionSnapshot}
+                  onTouchEnd={commitInteractionSnapshot}
+                  onChange={(e) => updateSelectedClip({ durationInCut: parseFloat(e.target.value) }, "resync")}
+                  className="w-full accent-blue-500 h-1.5 rounded bg-slate-900 cursor-pointer"
+                />
+              </div>
+
+              {/* Fade In / Out */}
+              <div className="flex flex-col gap-1">
+                <span className="text-[10px] text-slate-400 font-mono flex justify-between">
+                  <span>FADE IN / OUT</span>
+                  <span className="text-violet-400 font-bold">
+                    {(selectedClipDetails.fadeIn ?? 0).toFixed(1)}s / {(selectedClipDetails.fadeOut ?? 0).toFixed(1)}s
+                  </span>
+                </span>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="range"
+                    min="0"
+                    max="3"
+                    step="0.2"
+                    title="Fade In"
+                    value={selectedClipDetails.fadeIn ?? 0}
+                    onMouseDown={takeInteractionSnapshot}
+                    onMouseUp={commitInteractionSnapshot}
+                    onChange={(e) => updateSelectedClip({ fadeIn: parseFloat(e.target.value) }, "resync")}
+                    className="w-1/2 accent-violet-500 h-1.5 rounded bg-slate-900 cursor-pointer"
+                  />
+                  <input
+                    type="range"
+                    min="0"
+                    max="3"
+                    step="0.2"
+                    title="Fade Out"
+                    value={selectedClipDetails.fadeOut ?? 0}
+                    onMouseDown={takeInteractionSnapshot}
+                    onMouseUp={commitInteractionSnapshot}
+                    onChange={(e) => updateSelectedClip({ fadeOut: parseFloat(e.target.value) }, "resync")}
+                    className="w-1/2 accent-violet-500 h-1.5 rounded bg-slate-900 cursor-pointer"
+                  />
                 </div>
               </div>
-            );
-          })}
-        </div>
-      )}
-
-      {/* Clip editor operations */}
-      {selectedClipDetails && (
-        <div id="clip-editing-subpanel" className="bg-slate-950/80 border border-slate-800 p-3.5 rounded-xl flex flex-col gap-3 font-sans mt-1">
-          <div className="flex items-center justify-between border-b border-slate-800/60 pb-2">
-            <span className="text-xs font-semibold tracking-wider text-blue-400 truncate uppercase flex items-center gap-1.5">
-              <span>⚙️ SELECTED:</span>
-              <span className="text-slate-200">{selectedClipDetails.name}</span>
-            </span>
-            <button
-              id="clip-delete-btn"
-              onClick={handleDeleteSelected}
-              className="text-rose-400 hover:text-rose-300 p-1 flex items-center gap-1 text-xs font-medium cursor-pointer transition-colors"
-            >
-              <Trash2 size={13} /> Delete Layer
-            </button>
-          </div>
-
-          <div className="grid grid-cols-2 gap-4">
-            {/* Slip Position Slider */}
-            <div className="flex flex-col gap-1.5">
-              <span className="text-[10px] text-slate-400 font-mono flex justify-between">
-                <span>START TIME OFFSET</span>
-                <span className="text-blue-400 font-bold">{selectedClipDetails.startOffset.toFixed(1)}s</span>
-              </span>
-              <input
-                id="clip-offset-input-range"
-                type="range"
-                min="0"
-                max={Math.max(8.0, timelineLength - 1.0)}
-                step="0.1"
-                value={selectedClipDetails.startOffset}
-                onMouseDown={takeInteractionSnapshot}
-                onTouchStart={takeInteractionSnapshot}
-                onMouseUp={commitInteractionSnapshot}
-                onTouchEnd={commitInteractionSnapshot}
-                onChange={(e) => handleClipOffsetChange(parseFloat(e.target.value))}
-                className="w-full accent-blue-500 h-1.5 rounded bg-slate-900 cursor-pointer"
-              />
             </div>
 
-            {/* Clip Speed slider */}
-            <div className="flex flex-col gap-1.5">
-              <span className="text-[10px] text-slate-400 font-mono flex justify-between">
-                <span>SPEED MULTIPLIER</span>
-                <span className="text-blue-400 font-bold">{selectedClipDetails.speed.toFixed(2)}x</span>
-              </span>
-              <input
-                id="clip-speed-input-range"
-                type="range"
-                min="0.5"
-                max="2.0"
-                step="0.1"
-                value={selectedClipDetails.speed}
-                onMouseDown={takeInteractionSnapshot}
-                onTouchStart={takeInteractionSnapshot}
-                onMouseUp={commitInteractionSnapshot}
-                onTouchEnd={commitInteractionSnapshot}
-                onChange={(e) => handleClipSpeedChange(parseFloat(e.target.value))}
-                className="w-full accent-blue-500 h-1.5 rounded bg-slate-900 cursor-pointer"
-              />
+            <div className="flex items-center gap-2 pt-2 border-t border-slate-800">
+              <button
+                id="clip-split-trigger"
+                type="button"
+                disabled={
+                  playhead <= selectedClipDetails.startOffset ||
+                  playhead >= selectedClipDetails.startOffset + selectedClipDetails.durationInCut / selectedClipDetails.speed
+                }
+                onClick={handleSplit}
+                className="flex-1 py-1.5 px-3 text-xs font-semibold rounded-lg bg-blue-950/80 text-blue-300 border border-blue-900/60 hover:bg-blue-900/50 flex items-center justify-center gap-1.5 disabled:opacity-35 disabled:cursor-not-allowed transition-all cursor-pointer"
+              >
+                <Scissors size={13} /> Split at Playhead ({playhead.toFixed(2)}s)
+              </button>
             </div>
           </div>
-
-          {/* Split actions */}
-          <div className="flex items-center gap-2 pt-2 border-t border-slate-800">
-            <button
-              id="clip-split-trigger"
-              disabled={playhead <= selectedClipDetails.startOffset || playhead >= (selectedClipDetails.startOffset + selectedClipDetails.durationInCut / selectedClipDetails.speed)}
-              onClick={handleSplit}
-              className="flex-1 py-1.5 px-3 text-xs font-semibold rounded-lg bg-blue-950/80 text-blue-300 border border-blue-900/60 hover:bg-blue-900/50 flex items-center justify-center gap-1.5 disabled:opacity-30 disabled:cursor-not-allowed transition-all cursor-pointer"
-            >
-              <Scissors size={13} /> Split at Playhead ({playhead.toFixed(2)}s)
-            </button>
-          </div>
-        </div>
-      )}
-    </div>
-  );
+        )}
+      </div>
+    );
+  };
 
   const renderEqualizer = () => (
-    <div id="equalizer-settings-container" className="bg-slate-900 border border-slate-800 rounded-2xl p-4 flex flex-col gap-4 shadow-md">
-      {/* Toggle Title Bar */}
+    <div id="equalizer-settings-container" className="bg-slate-900 border border-slate-800 rounded-2xl p-4 flex flex-col gap-3.5 shadow-md">
       <div className="flex items-center justify-between border-b border-slate-800 pb-2">
         <div className="flex flex-col gap-1">
           <div className="flex items-center gap-2">
@@ -1083,21 +1808,19 @@ export const EditorView: React.FC<EditorViewProps> = ({
           </div>
           {selectedClipDetails ? (
             <span className="text-[10px] font-mono font-medium text-amber-400 bg-amber-500/10 px-2 py-0.5 rounded border border-amber-500/20 w-fit uppercase">
-              🎛️ Layer: {selectedClipDetails.name}
+              Layer: {selectedClipDetails.name}
             </span>
           ) : (
-            <span className="text-[10px] font-mono text-slate-500">
-              Editing default profile
-            </span>
+            <span className="text-[10px] font-mono text-slate-500">Editing default profile</span>
           )}
         </div>
 
         <div className="flex items-center gap-3">
           <button
             id="reset-eq-btn"
+            type="button"
             onClick={resetActiveEq}
-            title="Reset Equalizer to flat profile"
-            className="px-2 py-1 flex items-center gap-1 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg text-[10px] font-bold tracking-wide border border-slate-700/80 font-mono transition-all active:scale-95 cursor-pointer"
+            className="px-2 py-1 flex items-center gap-1 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg text-[10px] font-bold border border-slate-700/80 font-mono transition-all cursor-pointer"
           >
             <RotateCcw size={10} className="text-blue-400" />
             RESET
@@ -1107,13 +1830,10 @@ export const EditorView: React.FC<EditorViewProps> = ({
               id="equalizer-master-toggle"
               type="checkbox"
               checked={activeEq.isEnabled}
-              onChange={(e) => {
-                const updated = { ...activeEq, isEnabled: e.target.checked };
-                updateActiveEq(updated);
-              }}
+              onChange={(e) => updateActiveEq({ ...activeEq, isEnabled: e.target.checked })}
               className="sr-only peer"
             />
-            <div className="w-10 h-5 bg-slate-800 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-slate-400 after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-blue-600 peer-checked:after:bg-white"></div>
+            <div className="w-10 h-5 bg-slate-800 rounded-full peer peer-checked:after:translate-x-full after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-slate-400 after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-blue-600 peer-checked:after:bg-white"></div>
             <span className="ml-1.5 text-[9px] font-semibold text-slate-400 uppercase tracking-widest font-mono">
               {activeEq.isEnabled ? "ON" : "OFF"}
             </span>
@@ -1121,7 +1841,24 @@ export const EditorView: React.FC<EditorViewProps> = ({
         </div>
       </div>
 
-      {/* 5 bands and sliders */}
+      {/* 1-Click EQ Presets */}
+      <div className="flex items-center gap-1.5 overflow-x-auto pb-1 scrollbar-none">
+        {EQ_PRESETS.map((preset) => (
+          <button
+            key={preset.id}
+            type="button"
+            onClick={() => {
+              takeInteractionSnapshot();
+              updateActiveEq({ ...preset.eq });
+              commitInteractionSnapshot();
+            }}
+            className="px-2 py-1 rounded-lg bg-slate-950 hover:bg-slate-800 border border-slate-800 hover:border-blue-500/50 text-[9px] font-mono font-semibold text-slate-300 whitespace-nowrap cursor-pointer transition-colors"
+          >
+            {preset.name}
+          </button>
+        ))}
+      </div>
+
       <div id="equalizer-fader-slots" className={`grid grid-cols-5 gap-1 pt-1 transition-opacity ${activeEq.isEnabled ? "opacity-100" : "opacity-35 pointer-events-none"}`}>
         {[
           { tag: "60Hz", key: "hz60" },
@@ -1135,7 +1872,7 @@ export const EditorView: React.FC<EditorViewProps> = ({
             <div key={tag} className="flex flex-col items-center gap-2">
               <span className="text-[9px] font-mono font-medium text-slate-400">{tag}</span>
               <div className="h-28 flex items-center justify-center p-1.5 relative bg-slate-950 rounded-xl border border-slate-800/80 w-8">
-                <div className="absolute inset-y-2 left-1/2 -translate-x-1/2 w-0.5 bg-slate-900 border-dashed"></div>
+                <div className="absolute inset-y-2 left-1/2 -translate-x-1/2 w-0.5 bg-slate-900"></div>
                 <input
                   id={`eq-fader-${key}`}
                   type="range"
@@ -1148,25 +1885,21 @@ export const EditorView: React.FC<EditorViewProps> = ({
                   onTouchStart={takeInteractionSnapshot}
                   onMouseUp={commitInteractionSnapshot}
                   onTouchEnd={commitInteractionSnapshot}
-                  onChange={(e) => {
-                    const updated = { ...activeEq, [key]: parseInt(e.target.value) };
-                    updateActiveEq(updated);
-                  }}
-                  className="h-full vertical-range accent-blue-500 cursor-pointer appearance-none bg-transparent w-full z-10"
+                  onChange={(e) => updateActiveEq({ ...activeEq, [key]: parseInt(e.target.value, 10) })}
+                  className="h-full accent-blue-500 cursor-pointer appearance-none bg-transparent w-full z-10"
                 />
               </div>
-              <span className="text-[10px] font-mono text-blue-500 font-bold">{val > 0 ? `+${val}` : val}dB</span>
+              <span className="text-[10px] font-mono text-blue-400 font-bold">{val > 0 ? `+${val}` : val}dB</span>
             </div>
           );
         })}
       </div>
 
-      {/* Equalizer sub-settings (Bass boost, Surround sound) */}
-      <div id="equalizer-special-modes" className="grid grid-cols-2 gap-3 pt-2.5 border-t border-slate-800/80">
+      <div id="equalizer-special-modes" className="grid grid-cols-2 gap-3 pt-2 border-t border-slate-800/80">
         <div className="flex items-center justify-between bg-slate-950/60 p-2.5 rounded-xl border border-slate-800">
           <div className="flex flex-col">
             <span className="text-[10px] font-bold text-slate-300 tracking-wide">BASS BOOST</span>
-            <span className="text-[8px] text-slate-500 font-mono">Thumping sub-bass</span>
+            <span className="text-[8px] text-slate-500 font-mono">Sub-bass punch</span>
           </div>
           <label className="relative inline-flex items-center cursor-pointer">
             <input
@@ -1174,20 +1907,17 @@ export const EditorView: React.FC<EditorViewProps> = ({
               type="checkbox"
               disabled={!activeEq.isEnabled}
               checked={activeEq.isBassBoost}
-              onChange={(e) => {
-                const updated = { ...activeEq, isBassBoost: e.target.checked };
-                updateActiveEq(updated);
-              }}
+              onChange={(e) => updateActiveEq({ ...activeEq, isBassBoost: e.target.checked })}
               className="sr-only peer"
             />
-            <div className="w-8 h-4 bg-slate-800 rounded-full peer peer-focus:outline-none peer-checked:after:translate-x-full after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-slate-400 after:rounded-full after:h-3 after:w-3 after:transition-all peer-checked:bg-blue-600 peer-checked:after:bg-white disabled:opacity-40"></div>
+            <div className="w-8 h-4 bg-slate-800 rounded-full peer peer-checked:after:translate-x-full after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-slate-400 after:rounded-full after:h-3 after:w-3 after:transition-all peer-checked:bg-blue-600 peer-checked:after:bg-white"></div>
           </label>
         </div>
 
         <div className="flex items-center justify-between bg-slate-950/60 p-2.5 rounded-xl border border-slate-800">
           <div className="flex flex-col">
             <span className="text-[10px] font-bold text-slate-300 tracking-wide">SURROUND</span>
-            <span className="text-[8px] text-slate-500 font-mono">Haas wide audio</span>
+            <span className="text-[8px] text-slate-500 font-mono">Haas wide stereo</span>
           </div>
           <label className="relative inline-flex items-center cursor-pointer">
             <input
@@ -1195,13 +1925,10 @@ export const EditorView: React.FC<EditorViewProps> = ({
               type="checkbox"
               disabled={!activeEq.isEnabled}
               checked={activeEq.isSurroundSound}
-              onChange={(e) => {
-                const updated = { ...activeEq, isSurroundSound: e.target.checked };
-                updateActiveEq(updated);
-              }}
+              onChange={(e) => updateActiveEq({ ...activeEq, isSurroundSound: e.target.checked })}
               className="sr-only peer"
             />
-            <div className="w-8 h-4 bg-slate-800 rounded-full peer peer-focus:outline-none peer-checked:after:translate-x-full after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-slate-400 after:rounded-full after:h-3 after:w-3 after:transition-all peer-checked:bg-blue-600 peer-checked:after:bg-white disabled:opacity-40"></div>
+            <div className="w-8 h-4 bg-slate-800 rounded-full peer peer-checked:after:translate-x-full after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-slate-400 after:rounded-full after:h-3 after:w-3 after:transition-all peer-checked:bg-blue-600 peer-checked:after:bg-white"></div>
           </label>
         </div>
       </div>
@@ -1215,94 +1942,44 @@ export const EditorView: React.FC<EditorViewProps> = ({
           <Volume2 className="text-blue-500" size={16} />
           <span className="text-xs font-bold tracking-widest text-slate-300 uppercase">DYNAMIC AUDIO BANDS</span>
         </div>
-        <div className="flex items-center gap-2">
-          <button
-            id="reset-dyn-btn"
-            onClick={resetActiveDyn}
-            title="Reset dynamic bands to default 1.0x"
-            className="px-2 py-1 flex items-center gap-1 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg text-[10px] font-bold tracking-wide border border-slate-700/80 font-mono transition-all active:scale-95 cursor-pointer"
-          >
-            <RotateCcw size={10} className="text-blue-400" />
-            RESET
-          </button>
-        </div>
+        <button
+          id="reset-dyn-btn"
+          type="button"
+          onClick={resetActiveDyn}
+          className="px-2 py-1 flex items-center gap-1 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg text-[10px] font-bold border border-slate-700/80 font-mono transition-all cursor-pointer"
+        >
+          <RotateCcw size={10} className="text-blue-400" />
+          RESET
+        </button>
       </div>
 
       <div className="flex flex-col gap-3">
-        {/* Low Freq Slider */}
-        <div className="flex flex-col gap-1">
-          <div className="flex justify-between text-[11px] font-medium text-slate-400 font-mono">
-            <span>LOW BAND (BASS) Vol</span>
-            <span className="text-blue-400 font-bold">{activeDyn.lowFreq.toFixed(2)}x</span>
+        {[
+          { id: "dynamic-lowfreq-slider", label: "LOW BAND (BASS)", key: "lowFreq" as const },
+          { id: "dynamic-medfreq-slider", label: "MID BAND (VOCAL)", key: "medFreq" as const },
+          { id: "dynamic-highfreq-slider", label: "HIGH BAND (AIR)", key: "highFreq" as const },
+        ].map((band) => (
+          <div key={band.key} className="flex flex-col gap-1">
+            <div className="flex justify-between text-[11px] font-medium text-slate-400 font-mono">
+              <span>{band.label}</span>
+              <span className="text-blue-400 font-bold">{activeDyn[band.key].toFixed(2)}x</span>
+            </div>
+            <input
+              id={band.id}
+              type="range"
+              min="0.0"
+              max="1.5"
+              step="0.05"
+              value={activeDyn[band.key]}
+              onMouseDown={takeInteractionSnapshot}
+              onTouchStart={takeInteractionSnapshot}
+              onMouseUp={commitInteractionSnapshot}
+              onTouchEnd={commitInteractionSnapshot}
+              onChange={(e) => updateActiveDyn({ ...activeDyn, [band.key]: parseFloat(e.target.value) })}
+              className="w-full accent-blue-500 h-1.5 rounded cursor-pointer appearance-none bg-slate-950"
+            />
           </div>
-          <input
-            id="dynamic-lowfreq-slider"
-            type="range"
-            min="0.0"
-            max="1.5"
-            step="0.05"
-            value={activeDyn.lowFreq}
-            onMouseDown={takeInteractionSnapshot}
-            onTouchStart={takeInteractionSnapshot}
-            onMouseUp={commitInteractionSnapshot}
-            onTouchEnd={commitInteractionSnapshot}
-            onChange={(e) => {
-              const updated = { ...activeDyn, lowFreq: parseFloat(e.target.value) };
-              updateActiveDyn(updated);
-            }}
-            className="w-full accent-blue-500 h-1.5 rounded cursor-pointer appearance-none bg-slate-950"
-          />
-        </div>
-
-        {/* Med Freq Slider */}
-        <div className="flex flex-col gap-1">
-          <div className="flex justify-between text-[11px] font-medium text-slate-400 font-mono">
-            <span>MID BAND (VOCAL) Vol</span>
-            <span className="text-blue-400 font-bold">{activeDyn.medFreq.toFixed(2)}x</span>
-          </div>
-          <input
-            id="dynamic-medfreq-slider"
-            type="range"
-            min="0.0"
-            max="1.5"
-            step="0.05"
-            value={activeDyn.medFreq}
-            onMouseDown={takeInteractionSnapshot}
-            onTouchStart={takeInteractionSnapshot}
-            onMouseUp={commitInteractionSnapshot}
-            onTouchEnd={commitInteractionSnapshot}
-            onChange={(e) => {
-              const updated = { ...activeDyn, medFreq: parseFloat(e.target.value) };
-              updateActiveDyn(updated);
-            }}
-            className="w-full accent-blue-500 h-1.5 rounded cursor-pointer appearance-none bg-slate-950"
-          />
-        </div>
-
-        {/* High Freq Slider */}
-        <div className="flex flex-col gap-1">
-          <div className="flex justify-between text-[11px] font-medium text-slate-400 font-mono">
-            <span>HIGH BAND (TREBLE) Vol</span>
-            <span className="text-blue-400 font-bold">{activeDyn.highFreq.toFixed(2)}x</span>
-          </div>
-          <input
-            id="dynamic-highfreq-slider"
-            type="range"
-            min="0.0"
-            max="1.5"
-            step="0.05"
-            value={activeDyn.highFreq}
-            onMouseDown={takeInteractionSnapshot}
-            onTouchStart={takeInteractionSnapshot}
-            onMouseUp={commitInteractionSnapshot}
-            onTouchEnd={commitInteractionSnapshot}
-            onChange={(e) => {
-              const updated = { ...activeDyn, highFreq: parseFloat(e.target.value) };
-              updateActiveDyn(updated);
-            }}
-            className="w-full accent-blue-500 h-1.5 rounded cursor-pointer appearance-none bg-slate-950"
-          />
-        </div>
+        ))}
       </div>
     </div>
   );
@@ -1312,25 +1989,23 @@ export const EditorView: React.FC<EditorViewProps> = ({
       <div className="flex items-center justify-between border-b border-slate-800 pb-2">
         <div className="flex flex-col gap-1">
           <div className="flex items-center gap-2">
-            <Mic className="text-blue-500 animate-pulse" size={16} />
-            <span className="text-xs font-bold tracking-widest text-slate-300 uppercase">VOCAL & VOICE SETTINGS</span>
+            <Mic className="text-blue-500" size={16} />
+            <span className="text-xs font-bold tracking-widest text-slate-300 uppercase">VOCAL &amp; VOICE FX</span>
           </div>
           {selectedClipDetails ? (
             <span className="text-[10px] font-mono font-semibold text-blue-400 bg-blue-500/10 px-2 py-0.5 rounded border border-blue-500/20 w-fit uppercase">
-              🎤 Layer: {selectedClipDetails.name}
+              Layer: {selectedClipDetails.name}
             </span>
           ) : (
-            <span className="text-[10px] font-mono text-slate-500">
-              Editing default profile
-            </span>
+            <span className="text-[10px] font-mono text-slate-500">Editing default profile</span>
           )}
         </div>
         <div className="flex items-center gap-2">
           <button
             id="reset-voice-btn"
+            type="button"
             onClick={resetActiveVoice}
-            title="Reset voice settings to bypassed neutral"
-            className="px-2 py-1 flex items-center gap-1 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg text-[10px] font-bold tracking-wide border border-slate-700/80 font-mono transition-all active:scale-95 cursor-pointer"
+            className="px-2 py-1 flex items-center gap-1 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg text-[10px] font-bold border border-slate-700/80 font-mono transition-all cursor-pointer"
           >
             <RotateCcw size={10} className="text-blue-400" />
             RESET
@@ -1340,21 +2015,17 @@ export const EditorView: React.FC<EditorViewProps> = ({
               id="voice-master-toggle"
               type="checkbox"
               checked={activeVoice.isEnabled}
-              onChange={(e) => {
-                const updated = { ...activeVoice, isEnabled: e.target.checked };
-                updateActiveVoice(updated);
-              }}
+              onChange={(e) => updateActiveVoice({ ...activeVoice, isEnabled: e.target.checked })}
               className="sr-only peer"
             />
-            <div className="w-8 h-4 bg-slate-800 rounded-full peer peer-focus:outline-none peer-checked:after:translate-x-full after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-slate-400 after:rounded-full after:h-3 after:w-3 after:transition-all peer-checked:bg-blue-600 peer-checked:after:bg-white transition-all"></div>
+            <div className="w-8 h-4 bg-slate-800 rounded-full peer peer-checked:after:translate-x-full after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-slate-400 after:rounded-full after:h-3 after:w-3 after:transition-all peer-checked:bg-blue-600 peer-checked:after:bg-white"></div>
           </label>
         </div>
       </div>
 
       <div id="voice-settings-controls" className={`flex flex-col gap-3.5 transition-all duration-300 ${activeVoice.isEnabled ? "opacity-100" : "opacity-35 pointer-events-none"}`}>
-        {/* 10 Voice Filter selection list */}
         <div className="flex flex-col gap-1.5">
-          <label className="text-[10px] text-slate-400 font-bold tracking-widest font-mono uppercase">Vocal Tone Voice Filter</label>
+          <label className="text-[10px] text-slate-400 font-bold tracking-widest font-mono uppercase">Vocal Tone Filter</label>
           <div className="grid grid-cols-2 gap-1.5">
             {[
               { id: "neutral", label: "Neutral Studio" },
@@ -1366,16 +2037,13 @@ export const EditorView: React.FC<EditorViewProps> = ({
               { id: "robot", label: "Vocoder Robot" },
               { id: "cosmic", label: "Cosmic Phaser" },
               { id: "megaphone", label: "Megaphone" },
-              { id: "harmony", label: "Doubler Harmony" }
+              { id: "harmony", label: "Doubler Harmony" },
             ].map((filt) => (
               <button
                 key={filt.id}
                 type="button"
-                onClick={() => {
-                  const updated = { ...activeVoice, filterType: filt.id };
-                  updateActiveVoice(updated);
-                }}
-                className={`py-1.5 px-2.5 rounded-xl border text-[10px] font-bold tracking-wide transition-all duration-150 text-left flex items-center justify-between cursor-pointer ${
+                onClick={() => updateActiveVoice({ ...activeVoice, filterType: filt.id })}
+                className={`py-1.5 px-2.5 rounded-xl border text-[10px] font-bold tracking-wide transition-all text-left flex items-center justify-between cursor-pointer ${
                   activeVoice.filterType === filt.id
                     ? "bg-blue-600 border-blue-500 text-white shadow-md shadow-blue-900/30 font-mono"
                     : "bg-slate-950/60 border-slate-800 text-slate-400 hover:border-slate-700 hover:text-slate-200"
@@ -1388,10 +2056,9 @@ export const EditorView: React.FC<EditorViewProps> = ({
           </div>
         </div>
 
-        {/* Reverb Slider */}
         <div className="flex flex-col gap-1">
           <div className="flex justify-between text-[10px] font-bold text-slate-400 font-mono uppercase">
-            <span>Singing Reverb Amount</span>
+            <span>Reverb Amount</span>
             <span className="text-blue-400">{activeVoice.reverbAmount}%</span>
           </div>
           <input
@@ -1405,18 +2072,14 @@ export const EditorView: React.FC<EditorViewProps> = ({
             onTouchStart={takeInteractionSnapshot}
             onMouseUp={commitInteractionSnapshot}
             onTouchEnd={commitInteractionSnapshot}
-            onChange={(e) => {
-              const updated = { ...activeVoice, reverbAmount: parseInt(e.target.value) };
-              updateActiveVoice(updated);
-            }}
+            onChange={(e) => updateActiveVoice({ ...activeVoice, reverbAmount: parseInt(e.target.value, 10) })}
             className="w-full accent-blue-500 h-1.5 rounded cursor-pointer appearance-none bg-slate-950"
           />
         </div>
 
-        {/* Echo feedback level slider */}
         <div className="flex flex-col gap-1">
           <div className="flex justify-between text-[10px] font-bold text-slate-400 font-mono uppercase">
-            <span>Spatial Echo Feedback</span>
+            <span>Spatial Echo</span>
             <span className="text-blue-400">{activeVoice.echoLevel}%</span>
           </div>
           <input
@@ -1430,53 +2093,43 @@ export const EditorView: React.FC<EditorViewProps> = ({
             onTouchStart={takeInteractionSnapshot}
             onMouseUp={commitInteractionSnapshot}
             onTouchEnd={commitInteractionSnapshot}
-            onChange={(e) => {
-              const updated = { ...activeVoice, echoLevel: parseInt(e.target.value) };
-              updateActiveVoice(updated);
-            }}
+            onChange={(e) => updateActiveVoice({ ...activeVoice, echoLevel: parseInt(e.target.value, 10) })}
             className="w-full accent-blue-500 h-1.5 rounded cursor-pointer appearance-none bg-slate-950"
           />
         </div>
 
-        {/* Special mode toggles */}
         <div className="grid grid-cols-2 gap-3 pt-2 border-t border-slate-800/80">
           <div className="flex items-center justify-between bg-slate-950/60 p-2 rounded-xl border border-slate-800">
             <div className="flex flex-col">
               <span className="text-[10px] font-bold text-slate-300 tracking-wide">NOISE GATE</span>
-              <span className="text-[8px] text-slate-500 font-mono">Hum canceler</span>
+              <span className="text-[8px] text-slate-500 font-mono">Hum reducer</span>
             </div>
             <label className="relative inline-flex items-center cursor-pointer">
               <input
                 id="voice-noise-cancel-toggle"
                 type="checkbox"
                 checked={activeVoice.noiseCancellation}
-                onChange={(e) => {
-                  const updated = { ...activeVoice, noiseCancellation: e.target.checked };
-                  updateActiveVoice(updated);
-                }}
+                onChange={(e) => updateActiveVoice({ ...activeVoice, noiseCancellation: e.target.checked })}
                 className="sr-only peer"
               />
-              <div className="w-8 h-4 bg-slate-800 rounded-full peer peer-focus:outline-none peer-checked:after:translate-x-full after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-slate-400 after:rounded-full after:h-3 after:w-3 after:transition-all peer-checked:bg-blue-600 peer-checked:after:bg-white transition-all"></div>
+              <div className="w-8 h-4 bg-slate-800 rounded-full peer peer-checked:after:translate-x-full after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-slate-400 after:rounded-full after:h-3 after:w-3 after:transition-all peer-checked:bg-blue-600 peer-checked:after:bg-white"></div>
             </label>
           </div>
 
           <div className="flex items-center justify-between bg-slate-950/60 p-2 rounded-xl border border-slate-800">
             <div className="flex flex-col">
               <span className="text-[10px] font-bold text-slate-300 tracking-wide">ENHANCE</span>
-              <span className="text-[8px] text-slate-500 font-mono">Vocal compressor</span>
+              <span className="text-[8px] text-slate-500 font-mono">Vocal presence</span>
             </div>
             <label className="relative inline-flex items-center cursor-pointer">
               <input
                 id="voice-enhance-toggle"
                 type="checkbox"
                 checked={activeVoice.vocalEnhancement}
-                onChange={(e) => {
-                  const updated = { ...activeVoice, vocalEnhancement: e.target.checked };
-                  updateActiveVoice(updated);
-                }}
+                onChange={(e) => updateActiveVoice({ ...activeVoice, vocalEnhancement: e.target.checked })}
                 className="sr-only peer"
               />
-              <div className="w-8 h-4 bg-slate-800 rounded-full peer peer-focus:outline-none peer-checked:after:translate-x-full after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-slate-400 after:rounded-full after:h-3 after:w-3 after:transition-all peer-checked:bg-blue-600 peer-checked:after:bg-white transition-all"></div>
+              <div className="w-8 h-4 bg-slate-800 rounded-full peer peer-checked:after:translate-x-full after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-slate-400 after:rounded-full after:h-3 after:w-3 after:transition-all peer-checked:bg-blue-600 peer-checked:after:bg-white"></div>
             </label>
           </div>
         </div>
@@ -1486,7 +2139,6 @@ export const EditorView: React.FC<EditorViewProps> = ({
 
   return (
     <div id="editor-view-container" className="flex-1 flex flex-col h-full bg-slate-950 overflow-hidden relative">
-      {/* Hidden file upload inputs usable from both mobile and desktop */}
       <input
         id="hidden-uploader-node"
         ref={fileInputRef}
@@ -1504,13 +2156,22 @@ export const EditorView: React.FC<EditorViewProps> = ({
         className="hidden"
       />
 
-      {/* ========================================================= */}
-      {/* DESKTOP WORKSTATION LAYOUT (lg: 1024px and above)        */}
-      {/* ========================================================= */}
+      {statusNotice && (
+        <div
+          className={`fixed bottom-20 lg:bottom-6 right-4 sm:right-6 z-50 px-4 py-2.5 rounded-xl border shadow-2xl flex items-center gap-2 text-xs font-medium animate-fade-in ${
+            statusNotice.type === "error"
+              ? "bg-rose-950/95 border-rose-700 text-rose-200"
+              : "bg-slate-900/95 border-blue-500/50 text-blue-100"
+          }`}
+        >
+          <AlertCircle size={15} className={statusNotice.type === "error" ? "text-rose-400" : "text-blue-400"} />
+          <span>{statusNotice.text}</span>
+        </div>
+      )}
+
+      {/* DESKTOP WORKSTATION LAYOUT */}
       <div className="hidden lg:flex flex-col flex-1 h-full overflow-hidden">
-        {/* Top Header Deck */}
-        <div className="bg-slate-900 border-b border-slate-800 px-6 py-2.5 flex items-center justify-between gap-6 shrink-0 shadow-md">
-          {/* Left: Studio branding & project session info */}
+        <div className="bg-slate-900/80 border-b border-slate-800 px-6 py-2.5 flex items-center justify-between gap-6 shrink-0">
           <div className="flex items-center gap-3">
             <div className="w-8 h-8 rounded-xl bg-blue-600/20 border border-blue-500/30 flex items-center justify-center text-blue-400">
               <Activity size={17} />
@@ -1520,14 +2181,13 @@ export const EditorView: React.FC<EditorViewProps> = ({
                 STUDIO MASTER WORKSTATION
               </span>
               <span className="text-[10px] text-slate-500 font-mono">
-                Multitrack DAW & Real-time DSP Engine
+                Multitrack DAW • Live Instant DSP &amp; Limiter
               </span>
             </div>
           </div>
 
-          {/* Center telemetry and playhead timer readout */}
           <div className="flex items-center gap-4">
-            <div className="flex items-center gap-2 px-3 py-1.5 bg-slate-950 rounded-xl border border-slate-800 text-xs font-mono shadow-inner">
+            <div className="flex items-center gap-2 px-3 py-1.5 bg-slate-950 rounded-xl border border-slate-800 text-xs font-mono">
               <Clock size={13} className="text-blue-500" />
               <span className="text-blue-400 font-bold">{playhead.toFixed(2)}s</span>
               <span className="text-slate-600">/</span>
@@ -1540,33 +2200,25 @@ export const EditorView: React.FC<EditorViewProps> = ({
                 {isPlaying ? "LIVE PLAYING" : "STANDBY"}
               </span>
             </div>
-
-            <div className="hidden xl:flex items-center gap-2 bg-slate-950/80 px-3 py-1.5 rounded-xl border border-slate-800 text-xs font-mono">
-              <span className="text-slate-500 text-[10px] tracking-wider uppercase">ACTIVE TRACKS:</span>
-              <span className="text-blue-400 font-bold">{clips.length}</span>
-            </div>
           </div>
 
-          {/* Right Action: Finalize */}
-          <div className="flex items-center gap-3">
-            <button
-              id="desktop-editor-finalize-trigger"
-              onClick={onFinalize}
-              className="py-2 px-5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-bold tracking-wider text-xs flex items-center gap-2 shadow-lg shadow-blue-900/50 hover:shadow-blue-500/30 transition-all active:scale-[0.98] cursor-pointer"
-            >
-              <Maximize2 size={14} />
-              <span>FINALIZE & MASTER</span>
-            </button>
-          </div>
+          <button
+            id="desktop-editor-finalize-trigger"
+            type="button"
+            disabled={clips.length === 0}
+            onClick={onFinalize}
+            className="py-2 px-5 rounded-xl bg-blue-600 hover:bg-blue-500 disabled:opacity-40 disabled:cursor-not-allowed text-white font-bold tracking-wider text-xs flex items-center gap-2 shadow-lg shadow-blue-900/40 transition-all active:scale-[0.98] cursor-pointer"
+          >
+            <Maximize2 size={14} />
+            <span>FINALIZE &amp; MASTER</span>
+          </button>
         </div>
 
-        {/* 3-Column Studio Workstation Body */}
         <div className="flex-1 flex flex-row overflow-hidden min-h-0 divide-x divide-slate-800/80">
-          {/* Left Column: Sound Sources & Instruments Rack */}
-          <div className="w-80 flex flex-col p-4 gap-4 overflow-y-auto scrollbar-thin scrollbar-thumb-slate-800 bg-slate-950/80 shrink-0">
+          <div className="w-80 flex flex-col p-4 gap-3 overflow-y-auto bg-slate-950/80 shrink-0">
             <div className="flex items-center justify-between border-b border-slate-800/80 pb-2">
               <span className="text-xs font-bold tracking-widest text-slate-400 uppercase font-mono">
-                SOUND & INSTRUMENTS
+                SOUND &amp; SOURCES
               </span>
               <span className="text-[10px] text-blue-400 font-mono font-bold bg-slate-900 px-2 py-0.5 rounded border border-slate-800">
                 {clips.length} active
@@ -1575,50 +2227,31 @@ export const EditorView: React.FC<EditorViewProps> = ({
             {renderSources(true)}
           </div>
 
-          {/* Center Column: Multi-Track Timeline & Waveform */}
-          <div className="flex-1 flex flex-col p-4 gap-4 overflow-y-auto scrollbar-thin scrollbar-thumb-slate-800 bg-slate-950">
-            {/* Dynamic Deviation Analyzer */}
+          <div className="flex-1 flex flex-col p-4 gap-4 overflow-y-auto bg-slate-950">
             <WaveformVisualizer analyser={engine.getAnalyser()} isPlaying={isPlaying} />
-            {/* SCRUB TIMELINE PLAYHEAD placed under DYNAMIC DEVIATION ANALYZER */}
             {renderPlayheadScrubber(true)}
-            {/* Play, Stop, Undo, and Redo buttons under SCRUB TIMELINE PLAYHEAD */}
             {renderTransportControls(true)}
-            {/* Timeline track layers placed under Play, Stop, Undo, Redo buttons */}
             {renderTimeline(true)}
           </div>
 
-          {/* Right Column: Audio DSP Rack (Equalizer, Dynamics, Voice) */}
-          <div className="w-96 flex flex-col p-4 gap-4 overflow-y-auto scrollbar-thin scrollbar-thumb-slate-800 bg-slate-950/80 shrink-0">
+          <div className="w-96 flex flex-col p-4 gap-4 overflow-y-auto bg-slate-950/80 shrink-0">
             <div className="flex items-center justify-between border-b border-slate-800/80 pb-2">
               <span className="text-xs font-bold tracking-widest text-slate-400 uppercase font-mono">
                 DSP MASTERING RACK
               </span>
-              {/* Quick Filter tabs */}
               <div className="flex items-center gap-1 bg-slate-900 p-0.5 rounded-lg border border-slate-800 text-[10px] font-mono">
-                <button
-                  onClick={() => setDesktopRackTab("all")}
-                  className={`px-2 py-0.5 rounded transition-colors cursor-pointer ${desktopRackTab === "all" ? "bg-blue-600 text-white font-bold" : "text-slate-400 hover:text-slate-200"}`}
-                >
-                  All
-                </button>
-                <button
-                  onClick={() => setDesktopRackTab("eq")}
-                  className={`px-2 py-0.5 rounded transition-colors cursor-pointer ${desktopRackTab === "eq" ? "bg-blue-600 text-white font-bold" : "text-slate-400 hover:text-slate-200"}`}
-                >
-                  EQ
-                </button>
-                <button
-                  onClick={() => setDesktopRackTab("dynamic")}
-                  className={`px-2 py-0.5 rounded transition-colors cursor-pointer ${desktopRackTab === "dynamic" ? "bg-blue-600 text-white font-bold" : "text-slate-400 hover:text-slate-200"}`}
-                >
-                  Dyn
-                </button>
-                <button
-                  onClick={() => setDesktopRackTab("voice")}
-                  className={`px-2 py-0.5 rounded transition-colors cursor-pointer ${desktopRackTab === "voice" ? "bg-blue-600 text-white font-bold" : "text-slate-400 hover:text-slate-200"}`}
-                >
-                  Voice
-                </button>
+                {(["all", "eq", "dynamic", "voice"] as const).map((tab) => (
+                  <button
+                    key={tab}
+                    type="button"
+                    onClick={() => setDesktopRackTab(tab)}
+                    className={`px-2 py-0.5 rounded capitalize transition-colors cursor-pointer ${
+                      desktopRackTab === tab ? "bg-blue-600 text-white font-bold" : "text-slate-400 hover:text-slate-200"
+                    }`}
+                  >
+                    {tab === "dynamic" ? "Dyn" : tab.toUpperCase()}
+                  </button>
+                ))}
               </div>
             </div>
 
@@ -1629,69 +2262,80 @@ export const EditorView: React.FC<EditorViewProps> = ({
         </div>
       </div>
 
-      {/* ========================================================= */}
-      {/* MOBILE COMPACT VIEW (< lg: mobile phones and small tabs) */}
-      {/* ========================================================= */}
-      <div className="lg:hidden flex-1 flex flex-col p-4 gap-4 bg-slate-950 pb-24 justify-start overflow-y-auto">
-        {/* Waveform Realtime Visualizer */}
-        <WaveformVisualizer analyser={engine.getAnalyser()} isPlaying={isPlaying} />
+      {/* MOBILE / TABLET COMPACT VIEW */}
+      <div className="lg:hidden flex-1 flex flex-col min-h-0 bg-slate-950">
+        <div className="flex-1 flex flex-col p-4 gap-4 overflow-y-auto">
+          <WaveformVisualizer analyser={engine.getAnalyser()} isPlaying={isPlaying} />
+          {renderPlayheadScrubber(false)}
+          {renderTransportControls(false)}
+          {renderTimeline(false)}
+          {renderSources(false)}
+          {renderEqualizer()}
+          {renderDynamicAudio()}
+          {renderVoiceSettings()}
+        </div>
 
-        {/* SCRUB TIMELINE PLAYHEAD placed under DYNAMIC DEVIATION ANALYZER */}
-        {renderPlayheadScrubber(false)}
-
-        {/* Play, Stop, Undo, and Redo buttons under SCRUB TIMELINE PLAYHEAD */}
-        {renderTransportControls(false)}
-
-        {/* Timeline Tracks Section */}
-        {renderTimeline(false)}
-
-        {/* Add elements / uploads */}
-        {renderSources(false)}
-
-        {/* Equalizer */}
-        {renderEqualizer()}
-
-        {/* Dynamic Audio */}
-        {renderDynamicAudio()}
-
-        {/* Vocal & Voice Settings */}
-        {renderVoiceSettings()}
-
-        {/* Mobile Finalize Button Bar */}
-        <div className="fixed bottom-0 left-0 right-0 bg-gradient-to-t from-slate-950 via-slate-950/90 to-transparent p-4 flex justify-center z-45">
+        <div className="shrink-0 bg-slate-950/95 backdrop-blur-md p-3.5 flex justify-center border-t border-slate-800/80">
           <button
             id="editor-finalize-trigger"
+            type="button"
+            disabled={clips.length === 0}
             onClick={onFinalize}
-            className="w-full max-w-[390px] py-3.5 px-6 rounded-2xl bg-blue-600 hover:bg-blue-500 text-white font-bold tracking-wider text-sm flex items-center justify-center gap-2 shadow-lg shadow-blue-900/50 hover:shadow-blue-500/30 transition-all active:scale-[0.98] cursor-pointer"
+            className="w-full max-w-[390px] py-3 px-6 rounded-2xl bg-blue-600 hover:bg-blue-500 disabled:opacity-40 disabled:cursor-not-allowed text-white font-bold tracking-wider text-sm flex items-center justify-center gap-2 shadow-lg shadow-blue-900/40 transition-all active:scale-[0.98] cursor-pointer"
           >
             <Maximize2 size={16} />
-            FINALIZE
+            FINALIZE &amp; MASTER
           </button>
         </div>
       </div>
 
-      {/* Global Synthesizing Progress Modal */}
       {isSynthesizing && (
         <div className="fixed inset-0 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center z-50 p-6 animate-fade-in">
           <div className="bg-slate-900 border border-slate-800 rounded-2xl p-6 text-center max-w-xs flex flex-col items-center gap-4">
             <div className="w-12 h-12 border-4 border-blue-500 border-t-transparent rounded-full animate-spin"></div>
-            <p className="text-xs font-semibold text-slate-200">Synthesizing audio samples and preparing master timeline elements...</p>
+            <p className="text-xs font-semibold text-slate-200">
+              Processing audio waveform &amp; preparing studio layer...
+            </p>
           </div>
         </div>
       )}
 
-      {/* Global Custom Instruments Board Modal */}
       {isCustomInstrumentsOpen && (
         <CustomInstrumentsBoard
           audioContext={engine.getContext()}
           externalAnalyser={engine.getAnalyser()}
-          onAddRecordedClip={(newClip) => {
-            setSavedCustomInstruments((prev) => [...prev, newClip]);
+          onAddRecordedClip={(newClip, addDirectlyToTimeline) => {
+            const enrichedClip: AudioClip = {
+              ...newClip,
+              volume: 1.0,
+              pan: 0,
+              waveformPeaks: engine.computeWaveformPeaks(newClip.buffer),
+            };
+            setSavedCustomInstruments((prev) => [...prev, enrichedClip]);
+            if (addDirectlyToTimeline) {
+              const timelineId = `${enrichedClip.id}-tl-${Date.now()}`;
+              const tlClip: AudioClip = {
+                ...enrichedClip,
+                id: timelineId,
+                startOffset: 0,
+              };
+              setClips((prev) => {
+                const next = [...prev, tlClip];
+                resyncLiveTimeline(next);
+                return next;
+              });
+              setSelectedClipId(timelineId);
+              showNotice(`Added "${enrichedClip.name}" directly to timeline!`);
+            } else {
+              showNotice(`Saved "${enrichedClip.name}" to Recorded Library.`);
+            }
           }}
           onClose={() => {
             if (isCustomInstrumentsOpen) {
               setIsCustomInstrumentsOpen(false);
-              window.history.back();
+              if (window.history.state?.view === "instruments") {
+                window.history.back();
+              }
             }
           }}
         />

@@ -1,5 +1,5 @@
-import React, { useRef, useEffect } from "react";
-import { Activity } from "lucide-react";
+import React, { useRef, useEffect, useState } from "react";
+import { Activity, Waves, BarChart3 } from "lucide-react";
 
 interface WaveformVisualizerProps {
   analyser: AnalyserNode | null;
@@ -9,6 +9,7 @@ interface WaveformVisualizerProps {
 export const WaveformVisualizer: React.FC<WaveformVisualizerProps> = ({ analyser, isPlaying }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const [mode, setMode] = useState<"spectrum" | "oscilloscope">("spectrum");
 
   useEffect(() => {
     let animationId: number;
@@ -48,7 +49,8 @@ export const WaveformVisualizer: React.FC<WaveformVisualizerProps> = ({ analyser
     }
 
     const bufferLength = analyser ? analyser.frequencyBinCount : 64;
-    const dataArray = new Uint8Array(bufferLength);
+    const freqArray = new Uint8Array(bufferLength);
+    const timeArray = new Uint8Array(bufferLength);
 
     const draw = () => {
       animationId = requestAnimationFrame(draw);
@@ -60,16 +62,26 @@ export const WaveformVisualizer: React.FC<WaveformVisualizerProps> = ({ analyser
       const width = currentWidth;
       const height = currentHeight;
 
-      // Dark background sweep to create trailing neon glow
-      ctx.fillStyle = "rgba(10, 15, 30, 0.28)";
+      // Dark studio sweep background
+      ctx.fillStyle = "rgba(8, 13, 28, 0.34)";
       ctx.fillRect(0, 0, width, height);
+
+      // Subtle horizontal studio grid lines
+      ctx.strokeStyle = "rgba(30, 41, 59, 0.5)";
+      ctx.lineWidth = 1;
+      for (const ratio of [0.25, 0.5, 0.75]) {
+        ctx.beginPath();
+        ctx.moveTo(0, height * ratio);
+        ctx.lineTo(width, height * ratio);
+        ctx.stroke();
+      }
 
       let hasSignal = false;
       if (analyser) {
-        analyser.getByteFrequencyData(dataArray);
-        // Check if any frequency has a signal indicating active playing (threshold > 4 to filter quiet buzz)
+        analyser.getByteFrequencyData(freqArray);
+        analyser.getByteTimeDomainData(timeArray);
         for (let i = 0; i < bufferLength; i++) {
-          if (dataArray[i] > 4) {
+          if (freqArray[i] > 4) {
             hasSignal = true;
             break;
           }
@@ -77,59 +89,70 @@ export const WaveformVisualizer: React.FC<WaveformVisualizerProps> = ({ analyser
       }
 
       if (analyser && (isPlaying || hasSignal)) {
-        const barWidth = Math.max(2, (width / bufferLength) * 1.6);
-        let x = 0;
+        if (mode === "spectrum") {
+          const barCount = Math.min(48, bufferLength);
+          const barWidth = width / barCount;
+          let x = 0;
 
-        for (let i = 0; i < bufferLength; i++) {
-          const percent = dataArray[i] / 255;
-          const barHeight = Math.max(2, percent * height * 0.88);
+          for (let i = 0; i < barCount; i++) {
+            const percent = freqArray[i] / 255;
+            const barHeight = Math.max(2, percent * height * 0.85);
 
-          // Multi-color ocean blue to sky blue gradient
-          const gradient = ctx.createLinearGradient(0, height, 0, height - barHeight);
-          gradient.addColorStop(0, "rgba(29, 78, 216, 0.95)");  // Deep royal blue
-          gradient.addColorStop(0.5, "rgba(37, 99, 235, 0.85)"); // vibrant blue
-          gradient.addColorStop(1, "rgba(96, 165, 250, 0.95)");  // Neon light blue
+            const gradient = ctx.createLinearGradient(0, height, 0, height - barHeight);
+            gradient.addColorStop(0, "rgba(29, 78, 216, 0.95)");
+            gradient.addColorStop(0.55, "rgba(59, 130, 246, 0.9)");
+            gradient.addColorStop(1, "rgba(56, 189, 248, 0.98)");
 
-          ctx.fillStyle = gradient;
-          
-          // Draw rounded bars
+            ctx.fillStyle = gradient;
+            ctx.beginPath();
+            ctx.roundRect(x + 1, height - barHeight, Math.max(2, barWidth - 3), barHeight, [3, 3, 0, 0]);
+            ctx.fill();
+
+            // Peak cap highlight
+            if (percent > 0.08) {
+              ctx.fillStyle = "rgba(186, 230, 253, 0.9)";
+              ctx.fillRect(x + 1, height - barHeight - 2, Math.max(2, barWidth - 3), 1.5);
+            }
+
+            x += barWidth;
+          }
+        } else {
+          // Oscilloscope real-time waveform
+          ctx.shadowBlur = 10;
+          ctx.shadowColor = "#38bdf8";
+          ctx.strokeStyle = "#38bdf8";
+          ctx.lineWidth = 2;
           ctx.beginPath();
-          ctx.roundRect(x, height - barHeight, Math.max(1, barWidth - 2), barHeight, [3, 3, 0, 0]);
-          ctx.fill();
-
-          x += barWidth;
+          const sliceWidth = width / bufferLength;
+          let x = 0;
+          for (let i = 0; i < bufferLength; i++) {
+            const v = timeArray[i] / 128.0;
+            const y = (v * height) / 2;
+            if (i === 0) ctx.moveTo(x, y);
+            else ctx.lineTo(x, y);
+            x += sliceWidth;
+          }
+          ctx.lineTo(width, height / 2);
+          ctx.stroke();
+          ctx.shadowBlur = 0;
         }
-
-        // Draw horizontal pulsing ambient line
-        ctx.strokeStyle = "rgba(59, 130, 246, 0.55)";
-        ctx.lineWidth = 1.5;
-        ctx.beginPath();
-        ctx.moveTo(0, height / 2);
-        for (let i = 0; i < width; i += 8) {
-          const val = dataArray[Math.floor((i / width) * bufferLength)] || 10;
-          const offset = (val / 255) * 18 * Math.sin(i * 0.05 + Date.now() * 0.005);
-          ctx.lineTo(i, height / 2 + offset);
-        }
-        ctx.stroke();
-
       } else {
-        // Draw idle wave animation
+        // Calm idle sine pulse
         ctx.strokeStyle = "rgba(59, 130, 246, 0.35)";
         ctx.lineWidth = 1.5;
         ctx.beginPath();
         ctx.moveTo(0, height / 2);
-        
-        for (let i = 0; i < width; i++) {
-          const y = height / 2 + Math.sin(i * 0.03 + Date.now() * 0.003) * 12 * Math.sin(Date.now() * 0.001);
+        const now = Date.now();
+        for (let i = 0; i < width; i += 3) {
+          const y = height / 2 + Math.sin(i * 0.03 + now * 0.0028) * 10 * Math.sin(now * 0.001);
           ctx.lineTo(i, y);
         }
         ctx.stroke();
 
-        // Elegant centered status string
-        ctx.fillStyle = "rgba(148, 163, 184, 0.75)";
-        ctx.font = "11px jetbrainsMono, monospace";
+        ctx.fillStyle = "rgba(148, 163, 184, 0.78)";
+        ctx.font = "10px ui-monospace, SFMono-Regular, Menlo, monospace";
         ctx.textAlign = "center";
-        ctx.fillText("READY • TAP PLAY TO ANALYZE REALTIME DEVIATION", width / 2, height / 2 + 18);
+        ctx.fillText("STUDIO MONITOR READY • PRESS PLAY OR RECORD", width / 2, height / 2 + 22);
       }
 
       ctx.restore();
@@ -142,22 +165,32 @@ export const WaveformVisualizer: React.FC<WaveformVisualizerProps> = ({ analyser
       window.removeEventListener("resize", resize);
       if (resizeObserver) resizeObserver.disconnect();
     };
-  }, [analyser, isPlaying]);
+  }, [analyser, isPlaying, mode]);
 
   return (
     <div
       ref={containerRef}
       id="dynamic-deviation-analyzer-card"
-      className="w-full h-28 min-h-[112px] bg-slate-950 rounded-2xl border border-blue-900/40 overflow-hidden relative shadow-lg shadow-blue-950/50 shrink-0 select-none"
+      className="w-full h-28 min-h-[112px] bg-slate-950 rounded-2xl border border-blue-900/40 overflow-hidden relative shadow-lg shadow-blue-950/40 shrink-0 select-none"
     >
-      <div className="absolute top-2.5 left-3 px-2.5 py-1 rounded-full bg-slate-900/90 border border-blue-500/40 text-[10px] font-mono tracking-widest text-blue-400 font-bold flex items-center gap-1.5 shadow-md shadow-slate-950 z-20">
+      <div className="absolute top-2.5 left-3 px-2.5 py-1 rounded-full bg-slate-900/90 border border-blue-500/40 text-[10px] font-mono tracking-widest text-blue-400 font-bold flex items-center gap-1.5 shadow-md z-20">
         <Activity size={12} className={isPlaying ? "text-emerald-400 animate-pulse" : "text-blue-400"} />
         <span className={`w-2 h-2 rounded-full ${isPlaying ? "bg-emerald-400 animate-ping" : "bg-slate-600"}`}></span>
-        DYNAMIC DEVIATION ANALYZER
+        <span>DYNAMIC ANALYZER</span>
       </div>
-      <div className="absolute top-2.5 right-3 text-[9px] font-mono text-slate-500 z-20 hidden xs:inline bg-slate-900/80 px-2 py-0.5 rounded border border-slate-800">
-        {isPlaying ? "DSP 60Hz-14kHz" : "MONITOR LIVE"}
+
+      <div className="absolute top-2.5 right-3 flex items-center gap-1.5 z-20">
+        <button
+          type="button"
+          onClick={() => setMode((m) => (m === "spectrum" ? "oscilloscope" : "spectrum"))}
+          className="text-[9px] font-mono text-slate-300 hover:text-white bg-slate-900/90 hover:bg-slate-800 px-2 py-1 rounded-full border border-slate-700/80 flex items-center gap-1 cursor-pointer transition-colors"
+          title="Switch analyzer view"
+        >
+          {mode === "spectrum" ? <BarChart3 size={11} className="text-sky-400" /> : <Waves size={11} className="text-sky-400" />}
+          <span className="uppercase">{mode === "spectrum" ? "Spectrum" : "Scope"}</span>
+        </button>
       </div>
+
       <canvas ref={canvasRef} className="w-full h-full block" />
     </div>
   );
