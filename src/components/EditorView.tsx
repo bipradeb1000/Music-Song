@@ -172,6 +172,15 @@ export const EditorView: React.FC<EditorViewProps> = ({
   const resyncDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingHistoryResyncRef = useRef(false);
 
+  // Direct DOM refs so live playhead needle & timers animate at 60fps with ZERO React re-renders during playback
+  const playheadScrubDesktopRef = useRef<HTMLInputElement | null>(null);
+  const playheadScrubMobileRef = useRef<HTMLInputElement | null>(null);
+  const playheadTextDesktopRef = useRef<HTMLSpanElement | null>(null);
+  const playheadTextMobileRef = useRef<HTMLSpanElement | null>(null);
+  const footerPlayheadRef = useRef<HTMLSpanElement | null>(null);
+  const needleDesktopRef = useRef<HTMLDivElement | null>(null);
+  const needleMobileRef = useRef<HTMLDivElement | null>(null);
+
   const showNotice = useCallback((text: string, type: "info" | "error" = "info") => {
     setStatusNotice({ type, text });
   }, []);
@@ -230,6 +239,38 @@ export const EditorView: React.FC<EditorViewProps> = ({
   const timelineLength = Math.max(8.0, engine.getTimelineLength(clips));
   const selectedClipDetails = selectedClipId ? clips.find((c) => c.id === selectedClipId) || null : null;
 
+  const syncPlayheadDom = useCallback(
+    (rawPos: number, lenOverride?: number) => {
+      const total = Math.max(8.0, lenOverride ?? timelineLength);
+      const clamped = Math.max(0, Math.min(total, rawPos));
+      const formatted = `${clamped.toFixed(2)}s`;
+      const pct = `${Math.min(100, Math.max(0, (clamped / total) * 100))}%`;
+      if (playheadScrubDesktopRef.current) playheadScrubDesktopRef.current.value = String(clamped);
+      if (playheadScrubMobileRef.current) playheadScrubMobileRef.current.value = String(clamped);
+      if (playheadTextDesktopRef.current) playheadTextDesktopRef.current.textContent = formatted;
+      if (playheadTextMobileRef.current) playheadTextMobileRef.current.textContent = formatted;
+      if (footerPlayheadRef.current) footerPlayheadRef.current.textContent = formatted;
+      if (needleDesktopRef.current) needleDesktopRef.current.style.left = pct;
+      if (needleMobileRef.current) needleMobileRef.current.style.left = pct;
+    },
+    [timelineLength]
+  );
+
+  useEffect(() => {
+    if (!isPlaying) {
+      syncPlayheadDom(playhead);
+      return;
+    }
+    if (isCustomInstrumentsOpen) return;
+    let rafId = 0;
+    const tick = () => {
+      syncPlayheadDom(engine.getCurrentPlayhead());
+      rafId = requestAnimationFrame(tick);
+    };
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, [isPlaying, isCustomInstrumentsOpen, playhead, engine, syncPlayheadDom]);
+
   const isClipAudible = useCallback((clip: AudioClip, list: AudioClip[]) => {
     const hasSolo = list.some((c) => c.solo);
     return hasSolo ? Boolean(clip.solo && !clip.muted) : !clip.muted;
@@ -256,16 +297,17 @@ export const EditorView: React.FC<EditorViewProps> = ({
         equalizerRef.current,
         dynamicAudioRef.current,
         voiceSettingsRef.current,
-        (currentPos) => setPlayhead(Math.min(nextLen, currentPos)),
+        () => {},
         () => {
           setIsPlaying(false);
           setPlayhead(0);
+          syncPlayheadDom(0, nextLen);
         },
         targetPos,
         shouldLoop
       );
     },
-    [engine]
+    [engine, syncPlayheadDom]
   );
 
   // Throttled live resync for continuous timeline drags / trim sliders
@@ -307,8 +349,11 @@ export const EditorView: React.FC<EditorViewProps> = ({
       return;
     }
     if (isPlaying) {
+      const pausedAt = Math.min(timelineLength, engine.getCurrentPlayhead());
       engine.stopPlayingTimeline();
       setIsPlaying(false);
+      setPlayhead(pausedAt);
+      syncPlayheadDom(pausedAt);
     } else {
       const startAt = playhead >= timelineLength ? 0 : playhead;
       setIsPlaying(true);
@@ -317,27 +362,30 @@ export const EditorView: React.FC<EditorViewProps> = ({
         equalizer,
         dynamicAudio,
         voiceSettings,
-        (currentPos) => setPlayhead(Math.min(timelineLength, currentPos)),
+        () => {},
         () => {
           setIsPlaying(false);
           setPlayhead(0);
+          syncPlayheadDom(0);
         },
         startAt,
         loopPlayback
       );
     }
-  }, [clips, isPlaying, playhead, timelineLength, engine, equalizer, dynamicAudio, voiceSettings, loopPlayback, showNotice]);
+  }, [clips, isPlaying, playhead, timelineLength, engine, equalizer, dynamicAudio, voiceSettings, loopPlayback, showNotice, syncPlayheadDom]);
 
   const handleStop = () => {
     engine.stopPlayingTimeline();
     setIsPlaying(false);
     setPlayhead(0);
+    syncPlayheadDom(0);
   };
 
   const handleSplit = useCallback(() => {
     if (!selectedClipId) return;
     const oldIdx = clips.findIndex((c) => c.id === selectedClipId);
-    const splitRes = engine.splitClip(clips, selectedClipId, playhead);
+    const activePlayhead = engine.getIsPlaying() ? engine.getCurrentPlayhead() : playhead;
+    const splitRes = engine.splitClip(clips, selectedClipId, activePlayhead);
     if (splitRes === clips) {
       showNotice("Move the playhead inside the selected clip before splitting.", "error");
       return;
@@ -1000,11 +1048,14 @@ export const EditorView: React.FC<EditorViewProps> = ({
                       onClick={() => {
                         if (inst.buffer) {
                           const ctx = engine.getContext();
+                          if (ctx.state === "suspended") ctx.resume();
                           const source = ctx.createBufferSource();
                           source.buffer = inst.buffer;
-                          const analyser = engine.getAnalyser();
-                          source.connect(analyser || ctx.destination);
-                          source.start(0);
+                          source.connect(engine.getMasterInput());
+                          source.onended = () => {
+                            try { source.disconnect(); } catch {}
+                          };
+                          source.start(ctx.currentTime + 0.004);
                         }
                       }}
                       className="p-1 rounded bg-slate-900 border border-slate-800 text-slate-400 hover:text-white cursor-pointer"
@@ -1125,20 +1176,23 @@ export const EditorView: React.FC<EditorViewProps> = ({
           <span className="font-bold text-slate-300 tracking-wider uppercase">TIMELINE SCRUBBER</span>
         </div>
         <span className="text-blue-400 font-bold font-mono text-xs bg-slate-950 px-2.5 py-0.5 rounded-lg border border-slate-800">
-          {playhead.toFixed(2)}s <span className="text-slate-500 font-normal">/ {timelineLength.toFixed(1)}s</span>
+          <span ref={isDesktop ? playheadTextDesktopRef : playheadTextMobileRef}>{playhead.toFixed(2)}s</span>{" "}
+          <span className="text-slate-500 font-normal">/ {timelineLength.toFixed(1)}s</span>
         </span>
       </div>
 
       <input
+        ref={isDesktop ? playheadScrubDesktopRef : playheadScrubMobileRef}
         id={isDesktop ? "desktop-playhead-scrub" : "playhead-scrub-timeline"}
         type="range"
         min="0"
         max={timelineLength}
         step="0.05"
-        value={playhead}
+        defaultValue={playhead}
         onChange={(e) => {
           const val = parseFloat(e.target.value);
           setPlayhead(val);
+          syncPlayheadDom(val);
           if (isPlaying) {
             resyncLiveTimeline(clips, val);
           }
@@ -1416,6 +1470,7 @@ export const EditorView: React.FC<EditorViewProps> = ({
                 className={`relative flex flex-col gap-2 overflow-y-auto p-1 ${isDesktop ? "max-h-[360px]" : "max-h-60"}`}
               >
                 <div
+                  ref={isDesktop ? needleDesktopRef : needleMobileRef}
                   style={{ left: `${playheadPct}%` }}
                   className="pointer-events-none absolute top-0 bottom-0 w-0.5 bg-sky-400 shadow-[0_0_8px_rgba(56,189,248,0.8)] z-30"
                 >
@@ -1783,13 +1838,14 @@ export const EditorView: React.FC<EditorViewProps> = ({
                 id="clip-split-trigger"
                 type="button"
                 disabled={
-                  playhead <= selectedClipDetails.startOffset ||
-                  playhead >= selectedClipDetails.startOffset + selectedClipDetails.durationInCut / selectedClipDetails.speed
+                  !isPlaying &&
+                  (playhead <= selectedClipDetails.startOffset ||
+                    playhead >= selectedClipDetails.startOffset + selectedClipDetails.durationInCut / selectedClipDetails.speed)
                 }
                 onClick={handleSplit}
                 className="flex-1 py-1.5 px-3 text-xs font-semibold rounded-lg bg-blue-950/80 text-blue-300 border border-blue-900/60 hover:bg-blue-900/50 flex items-center justify-center gap-1.5 disabled:opacity-35 disabled:cursor-not-allowed transition-all cursor-pointer"
               >
-                <Scissors size={13} /> Split at Playhead ({playhead.toFixed(2)}s)
+                <Scissors size={13} /> Split at Playhead ({(isPlaying ? engine.getCurrentPlayhead() : playhead).toFixed(2)}s)
               </button>
             </div>
           </div>
@@ -2189,7 +2245,7 @@ export const EditorView: React.FC<EditorViewProps> = ({
           <div className="flex items-center gap-4">
             <div className="flex items-center gap-2 px-3 py-1.5 bg-slate-950 rounded-xl border border-slate-800 text-xs font-mono">
               <Clock size={13} className="text-blue-500" />
-              <span className="text-blue-400 font-bold">{playhead.toFixed(2)}s</span>
+              <span ref={footerPlayheadRef} className="text-blue-400 font-bold">{playhead.toFixed(2)}s</span>
               <span className="text-slate-600">/</span>
               <span className="text-slate-400">{timelineLength.toFixed(1)}s</span>
             </div>
@@ -2228,7 +2284,7 @@ export const EditorView: React.FC<EditorViewProps> = ({
           </div>
 
           <div className="flex-1 flex flex-col p-4 gap-4 overflow-y-auto bg-slate-950">
-            <WaveformVisualizer analyser={engine.getAnalyser()} isPlaying={isPlaying} />
+            <WaveformVisualizer analyser={engine.getAnalyser()} isPlaying={isPlaying && !isCustomInstrumentsOpen} />
             {renderPlayheadScrubber(true)}
             {renderTransportControls(true)}
             {renderTimeline(true)}
@@ -2265,7 +2321,7 @@ export const EditorView: React.FC<EditorViewProps> = ({
       {/* MOBILE / TABLET COMPACT VIEW */}
       <div className="lg:hidden flex-1 flex flex-col min-h-0 bg-slate-950">
         <div className="flex-1 flex flex-col p-4 gap-4 overflow-y-auto">
-          <WaveformVisualizer analyser={engine.getAnalyser()} isPlaying={isPlaying} />
+          <WaveformVisualizer analyser={engine.getAnalyser()} isPlaying={isPlaying && !isCustomInstrumentsOpen} />
           {renderPlayheadScrubber(false)}
           {renderTransportControls(false)}
           {renderTimeline(false)}
@@ -2304,6 +2360,7 @@ export const EditorView: React.FC<EditorViewProps> = ({
         <CustomInstrumentsBoard
           audioContext={engine.getContext()}
           externalAnalyser={engine.getAnalyser()}
+          synthDestination={engine.getMasterInput()}
           onAddRecordedClip={(newClip, addDirectlyToTimeline) => {
             const enrichedClip: AudioClip = {
               ...newClip,

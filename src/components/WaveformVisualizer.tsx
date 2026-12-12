@@ -92,18 +92,17 @@ export const WaveformVisualizer: React.FC<WaveformVisualizerProps> = ({ analyser
         if (mode === "spectrum") {
           const barCount = Math.min(48, bufferLength);
           const barWidth = width / barCount;
+          const spectrumGradient = ctx.createLinearGradient(0, height, 0, 0);
+          spectrumGradient.addColorStop(0, "rgba(29, 78, 216, 0.95)");
+          spectrumGradient.addColorStop(0.55, "rgba(59, 130, 246, 0.9)");
+          spectrumGradient.addColorStop(1, "rgba(56, 189, 248, 0.98)");
           let x = 0;
 
           for (let i = 0; i < barCount; i++) {
             const percent = freqArray[i] / 255;
             const barHeight = Math.max(2, percent * height * 0.85);
 
-            const gradient = ctx.createLinearGradient(0, height, 0, height - barHeight);
-            gradient.addColorStop(0, "rgba(29, 78, 216, 0.95)");
-            gradient.addColorStop(0.55, "rgba(59, 130, 246, 0.9)");
-            gradient.addColorStop(1, "rgba(56, 189, 248, 0.98)");
-
-            ctx.fillStyle = gradient;
+            ctx.fillStyle = spectrumGradient;
             ctx.beginPath();
             ctx.roundRect(x + 1, height - barHeight, Math.max(2, barWidth - 3), barHeight, [3, 3, 0, 0]);
             ctx.fill();
@@ -117,9 +116,7 @@ export const WaveformVisualizer: React.FC<WaveformVisualizerProps> = ({ analyser
             x += barWidth;
           }
         } else {
-          // Oscilloscope real-time waveform
-          ctx.shadowBlur = 10;
-          ctx.shadowColor = "#38bdf8";
+          // Oscilloscope real-time waveform (lightweight without per-frame shadowBlur overhead)
           ctx.strokeStyle = "#38bdf8";
           ctx.lineWidth = 2;
           ctx.beginPath();
@@ -134,7 +131,6 @@ export const WaveformVisualizer: React.FC<WaveformVisualizerProps> = ({ analyser
           }
           ctx.lineTo(width, height / 2);
           ctx.stroke();
-          ctx.shadowBlur = 0;
         }
       } else {
         // Calm idle sine pulse

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from "react";
+import React, { useState, useEffect, useRef, useMemo } from "react";
 import {
   Play,
   Pause,
@@ -48,7 +48,17 @@ interface CustomInstrumentsBoardProps {
   onAddRecordedClip: (clip: AudioClip, addDirectlyToTimeline?: boolean) => void;
   onClose: () => void;
   externalAnalyser?: AnalyserNode | null;
+  synthDestination?: AudioNode | null;
 }
+
+const TOTAL_WHITE_KEYS = KEYBOARD_KEYS.filter((k) => !k.isBlack).length;
+const KEYBOARD_LAYOUT = KEYBOARD_KEYS.map((keyboardKey, keyIdx) => ({
+  ...keyboardKey,
+  keyIdx,
+  leftPct: keyboardKey.isBlack
+    ? (KEYBOARD_KEYS.slice(0, keyIdx).filter((k) => !k.isBlack).length / TOTAL_WHITE_KEYS) * 100
+    : 0,
+}));
 
 const SEQ_ROWS = [
   { label: "Bass / Ghe", percType: "ghe", color: "bg-rose-500" },
@@ -62,6 +72,7 @@ export const CustomInstrumentsBoard: React.FC<CustomInstrumentsBoardProps> = ({
   onAddRecordedClip,
   onClose,
   externalAnalyser,
+  synthDestination,
 }) => {
   const [selectedInst, setSelectedInst] = useState<CustomInstrument | null>(null);
   const [categoryFilter, setCategoryFilter] = useState<string>("all");
@@ -72,9 +83,10 @@ export const CustomInstrumentsBoard: React.FC<CustomInstrumentsBoardProps> = ({
   const [stereoChorus, setStereoChorus] = useState<boolean>(true);
   const [showSargam, setShowSargam] = useState<boolean>(true);
   const [isStudioPanelExpanded, setIsStudioPanelExpanded] = useState<boolean>(false);
-  const [activeKeyFlash, setActiveKeyFlash] = useState<string | null>(null);
   const [boardNotice, setBoardNotice] = useState<string | null>(null);
   const isPointerDownRef = useRef(false);
+  const keyElementRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+  const keyFlashTimersRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
 
   // Percussion 16-Step Sequencer state
   const [showSequencer, setShowSequencer] = useState<boolean>(false);
@@ -116,6 +128,7 @@ export const CustomInstrumentsBoard: React.FC<CustomInstrumentsBoardProps> = ({
 
   const analyserRef = useRef<AnalyserNode | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const lastNoteTriggerMsRef = useRef<Record<string, number>>({});
 
   const synthOptions: SynthOptions = {
     acousticSpace,
@@ -130,7 +143,14 @@ export const CustomInstrumentsBoard: React.FC<CustomInstrumentsBoardProps> = ({
       isPointerDownRef.current = false;
     };
     window.addEventListener("pointerup", up);
-    return () => window.removeEventListener("pointerup", up);
+    window.addEventListener("pointercancel", up);
+    window.addEventListener("blur", up);
+    return () => {
+      window.removeEventListener("pointerup", up);
+      window.removeEventListener("pointercancel", up);
+      window.removeEventListener("blur", up);
+      Object.values(keyFlashTimersRef.current).forEach(clearTimeout);
+    };
   }, []);
 
   useEffect(() => {
@@ -156,10 +176,12 @@ export const CustomInstrumentsBoard: React.FC<CustomInstrumentsBoardProps> = ({
     return () => clearTimeout(t);
   }, [boardNotice]);
 
-  // Live Oscilloscope Renderer
+  // Live Oscilloscope Renderer (runs ONLY when FX panel is expanded — zero hidden GPU/CPU overhead)
   useEffect(() => {
+    if (!selectedInst || !isStudioPanelExpanded) return;
     let animationId: number;
     const canvas = canvasRef.current;
+    let reusableArray: Uint8Array | null = null;
 
     const draw = () => {
       animationId = requestAnimationFrame(draw);
@@ -181,21 +203,21 @@ export const CustomInstrumentsBoard: React.FC<CustomInstrumentsBoardProps> = ({
       }
 
       const bufferLength = analyser.frequencyBinCount;
-      const dataArray = new Uint8Array(bufferLength);
-      analyser.getByteTimeDomainData(dataArray);
+      if (!reusableArray || reusableArray.length !== bufferLength) {
+        reusableArray = new Uint8Array(bufferLength);
+      }
+      analyser.getByteTimeDomainData(reusableArray);
 
       ctx.fillStyle = "rgba(10, 15, 30, 0.4)";
       ctx.fillRect(0, 0, canvas.width, canvas.height);
-      ctx.shadowBlur = 8;
-      ctx.shadowColor = "#38bdf8";
-      ctx.lineWidth = 2.5;
+      ctx.lineWidth = 2.25;
       ctx.strokeStyle = "#38bdf8";
       ctx.beginPath();
 
       const sliceWidth = canvas.width / bufferLength;
       let x = 0;
       for (let i = 0; i < bufferLength; i++) {
-        const v = dataArray[i] / 128.0;
+        const v = reusableArray[i] / 128.0;
         const y = (v * canvas.height) / 2;
         if (i === 0) ctx.moveTo(x, y);
         else ctx.lineTo(x, y);
@@ -203,12 +225,11 @@ export const CustomInstrumentsBoard: React.FC<CustomInstrumentsBoardProps> = ({
       }
       ctx.lineTo(canvas.width, canvas.height / 2);
       ctx.stroke();
-      ctx.shadowBlur = 0;
     };
 
     draw();
     return () => cancelAnimationFrame(animationId);
-  }, [selectedInst, audioContext]);
+  }, [selectedInst, isStudioPanelExpanded, audioContext]);
 
   useEffect(() => {
     if (externalAnalyser) {
@@ -223,11 +244,13 @@ export const CustomInstrumentsBoard: React.FC<CustomInstrumentsBoardProps> = ({
     }
   }, [audioContext, externalAnalyser]);
 
-  // 16-Step Sequencer Playback Loop
+  // Sample-accurate Web Audio Lookahead 16-Step Sequencer
   const seqGridRef = useRef(seqGrid);
   seqGridRef.current = seqGrid;
   const seqOptsRef = useRef(synthOptions);
   seqOptsRef.current = synthOptions;
+  const soundDestRef = useRef<AudioNode | null>(null);
+  soundDestRef.current = synthDestination || analyserRef.current || null;
 
   useEffect(() => {
     if (seqTimerRef.current) {
@@ -241,29 +264,45 @@ export const CustomInstrumentsBoard: React.FC<CustomInstrumentsBoardProps> = ({
 
     if (audioContext.state === "suspended") audioContext.resume();
     let step = 0;
-    const stepMs = (60 / seqBpm / 4) * 1000;
+    let nextNoteTime = audioContext.currentTime + 0.03;
+    const stepDurationSec = 60 / seqBpm / 4;
+    const uiTimers: ReturnType<typeof setTimeout>[] = [];
 
-    const triggerStep = () => {
-      setSeqCurrentStep(step);
-      const grid = seqGridRef.current;
-      SEQ_ROWS.forEach((row, rIdx) => {
-        if (grid[rIdx]?.[step]) {
-          synthesizePercussionHit(
-            audioContext,
-            row.percType,
-            selectedInst.id,
-            seqOptsRef.current,
-            analyserRef.current || null
-          );
-        }
-      });
-      step = (step + 1) % 16;
+    const scheduler = () => {
+      const lookaheadEnd = audioContext.currentTime + 0.11;
+      while (nextNoteTime < lookaheadEnd) {
+        const scheduledStep = step;
+        const scheduledAt = nextNoteTime;
+        const grid = seqGridRef.current;
+
+        SEQ_ROWS.forEach((row, rIdx) => {
+          if (grid[rIdx]?.[scheduledStep]) {
+            synthesizePercussionHit(
+              audioContext,
+              row.percType,
+              selectedInst.id,
+              seqOptsRef.current,
+              soundDestRef.current,
+              scheduledAt
+            );
+          }
+        });
+
+        const uiDelayMs = Math.max(0, (scheduledAt - audioContext.currentTime) * 1000);
+        const uiTimer = setTimeout(() => setSeqCurrentStep(scheduledStep), uiDelayMs);
+        uiTimers.push(uiTimer);
+        if (uiTimers.length > 32) uiTimers.shift();
+
+        nextNoteTime += stepDurationSec;
+        step = (step + 1) % 16;
+      }
     };
 
-    triggerStep();
-    seqTimerRef.current = setInterval(triggerStep, stepMs);
+    scheduler();
+    seqTimerRef.current = setInterval(scheduler, 25);
     return () => {
       if (seqTimerRef.current) clearInterval(seqTimerRef.current);
+      uiTimers.forEach(clearTimeout);
     };
   }, [isSeqPlaying, seqBpm, selectedInst, audioContext]);
 
@@ -318,14 +357,31 @@ export const CustomInstrumentsBoard: React.FC<CustomInstrumentsBoardProps> = ({
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [selectedInst]);
 
+  const flashKeyElement = (noteName: string) => {
+    const el = keyElementRefs.current[noteName];
+    if (!el) return;
+    el.setAttribute("data-flash", "true");
+    const prevTimer = keyFlashTimersRef.current[noteName];
+    if (prevTimer) clearTimeout(prevTimer);
+    keyFlashTimersRef.current[noteName] = setTimeout(() => {
+      el.removeAttribute("data-flash");
+      delete keyFlashTimersRef.current[noteName];
+    }, 140);
+  };
+
   const playAndRecordNote = (noteName: string, frequencyOrPercType: number | string, percType?: string) => {
     if (!selectedInst) return;
-    if (audioContext.state === "suspended") audioContext.resume();
+    if (audioContext.state !== "running") audioContext.resume();
 
-    setActiveKeyFlash(noteName);
-    setTimeout(() => setActiveKeyFlash((prev) => (prev === noteName ? null : prev)), 160);
+    // Prevent rapid-fire duplicate re-triggers within 35ms on touch/pointer swipes
+    const nowMs = performance.now();
+    const lastMs = lastNoteTriggerMsRef.current[noteName] || 0;
+    if (nowMs - lastMs < 35) return;
+    lastNoteTriggerMsRef.current[noteName] = nowMs;
 
-    const feedbackNode = analyserRef.current || null;
+    flashKeyElement(noteName);
+
+    const feedbackNode = soundDestRef.current || synthDestination || analyserRef.current || null;
     const sustainScale = sustainPedal ? 1.85 : 1.0;
 
     const captureNote = (label: string, pitchVal: number, offsetDeltaSec: number, pType?: string) => {
@@ -362,24 +418,27 @@ export const CustomInstrumentsBoard: React.FC<CustomInstrumentsBoardProps> = ({
         synthesizeInstrumentNote(audioContext, frequencyOrPercType, selectedInst.id, synthOptions, feedbackNode, undefined, sustainScale);
         captureNote(noteName, frequencyOrPercType, 0);
       } else if (playMode === "octave") {
+        // 5ms micro-voicing prevents exact phase-locked transient summation spike
         [1, 2].forEach((m, idx) => {
           const f = frequencyOrPercType * m;
-          synthesizeInstrumentNote(audioContext, f, selectedInst.id, synthOptions, feedbackNode, undefined, sustainScale);
-          captureNote(`${noteName}${idx === 1 ? "+Oct" : ""}`, f, 0);
+          const delay = idx * 0.005;
+          synthesizeInstrumentNote(audioContext, f, selectedInst.id, synthOptions, feedbackNode, audioContext.currentTime + 0.005 + delay, sustainScale);
+          captureNote(`${noteName}${idx === 1 ? "+Oct" : ""}`, f, delay);
         });
       } else if (playMode === "chord") {
         const ratios = [1, 1.25992, 1.49831];
         ratios.forEach((r, idx) => {
           const f = frequencyOrPercType * r;
-          synthesizeInstrumentNote(audioContext, f, selectedInst.id, synthOptions, feedbackNode, undefined, sustainScale);
-          captureNote(`${noteName}${idx === 0 ? "" : idx === 1 ? "+3" : "+5"}`, f, 0);
+          const delay = idx * 0.006;
+          synthesizeInstrumentNote(audioContext, f, selectedInst.id, synthOptions, feedbackNode, audioContext.currentTime + 0.005 + delay, sustainScale);
+          captureNote(`${noteName}${idx === 0 ? "" : idx === 1 ? "+3" : "+5"}`, f, delay);
         });
       } else {
         const ratios = [1, 1.25992, 1.49831];
         ratios.forEach((r, idx) => {
           const f = frequencyOrPercType * r;
           const delay = idx * 0.085;
-          synthesizeInstrumentNote(audioContext, f, selectedInst.id, synthOptions, feedbackNode, audioContext.currentTime + delay, sustainScale);
+          synthesizeInstrumentNote(audioContext, f, selectedInst.id, synthOptions, feedbackNode, audioContext.currentTime + 0.005 + delay, sustainScale);
           captureNote(`${noteName}-arp${idx + 1}`, f, delay);
         });
       }
@@ -393,10 +452,11 @@ export const CustomInstrumentsBoard: React.FC<CustomInstrumentsBoardProps> = ({
     if (!selectedInst) return;
     if (audioContext.state === "suspended") audioContext.resume();
     const sustainScale = sustainPedal ? 1.85 : 1.0;
+    const dest = soundDestRef.current || synthDestination || analyserRef.current || null;
     STRING_FRETS.forEach((str, idx) => {
       const f = getNoteFreq(str.note) * str.mult;
       const delay = idx * 0.05;
-      synthesizeInstrumentNote(audioContext, f, selectedInst.id, synthOptions, analyserRef.current || null, audioContext.currentTime + delay, sustainScale);
+      synthesizeInstrumentNote(audioContext, f, selectedInst.id, synthOptions, dest, audioContext.currentTime + delay, sustainScale);
       if (isRecording && !isRecordingPaused) {
         const now = audioContext.currentTime;
         const startTs = recordingStartTimeRef.current ?? now;
@@ -547,20 +607,18 @@ export const CustomInstrumentsBoard: React.FC<CustomInstrumentsBoardProps> = ({
     const maxDuration = Math.max(...normalizedNotes.map((n) => n.time + n.duration)) || 2.0;
     const remainingTime = Math.max(0.2, maxDuration - startTimeOffset);
 
+    const baseAudioTime = audioContext.currentTime + 0.02;
+    const feedNode = soundDestRef.current || synthDestination || analyserRef.current || null;
     normalizedNotes.forEach((note) => {
       if (note.time >= startTimeOffset) {
-        const delay = (note.time - startTimeOffset) * 1000;
-        const timer = setTimeout(() => {
-          const feedNode = analyserRef.current || null;
-          let stopFn: () => void = () => {};
-          if (note.percType) {
-            stopFn = synthesizePercussionHit(audioContext, note.percType, note.instrumentId, synthOptions, feedNode);
-          } else {
-            stopFn = synthesizeInstrumentNote(audioContext, note.pitch, note.instrumentId, synthOptions, feedNode);
-          }
-          activeOscillatorsRef.current.push(stopFn);
-        }, delay);
-        playbackTimersRef.current.push(timer);
+        const scheduledAt = baseAudioTime + (note.time - startTimeOffset);
+        let stopFn: () => void = () => {};
+        if (note.percType) {
+          stopFn = synthesizePercussionHit(audioContext, note.percType, note.instrumentId, synthOptions, feedNode, scheduledAt);
+        } else {
+          stopFn = synthesizeInstrumentNote(audioContext, note.pitch, note.instrumentId, synthOptions, feedNode, scheduledAt);
+        }
+        activeOscillatorsRef.current.push(stopFn);
       }
     });
 
@@ -664,13 +722,14 @@ export const CustomInstrumentsBoard: React.FC<CustomInstrumentsBoardProps> = ({
     }, 30);
   };
 
-  const filteredInstruments = INSTRUMENTS_LIST.filter(
-    (inst) =>
-      (categoryFilter === "all" || inst.category === categoryFilter) &&
-      (!searchQuery.trim() ||
-        inst.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
-        inst.desc.toLowerCase().includes(searchQuery.toLowerCase()))
-  );
+  const filteredInstruments = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return INSTRUMENTS_LIST.filter(
+      (inst) =>
+        (categoryFilter === "all" || inst.category === categoryFilter) &&
+        (!q || inst.name.toLowerCase().includes(q) || inst.desc.toLowerCase().includes(q))
+    );
+  }, [categoryFilter, searchQuery]);
 
   const normalizedSequenceLength =
     recordedNotes.length > 0
@@ -678,12 +737,12 @@ export const CustomInstrumentsBoard: React.FC<CustomInstrumentsBoardProps> = ({
       : 0;
 
   return (
-    <div id="custom-instruments-slide-overlay" className="fixed inset-0 bg-slate-950/95 backdrop-blur-md z-50 overflow-y-auto p-4 flex flex-col gap-4 animate-fade-in">
+    <div id="custom-instruments-slide-overlay" className="fixed inset-0 bg-slate-950 z-50 overflow-y-auto p-4 flex flex-col gap-4 animate-fade-in">
       {/* Top Header */}
       <div className="flex items-center justify-between border-b border-slate-900 pb-3">
         <div className="flex flex-col">
           <div className="flex items-center gap-2">
-            <Radio className="text-blue-500 animate-pulse" size={18} />
+            <Radio className="text-blue-500" size={18} />
             <span className="text-sm font-black tracking-widest text-slate-100 uppercase">
               PRO VIRTUAL INSTRUMENT STUDIO ({INSTRUMENTS_LIST.length} INSTRUMENTS)
             </span>
@@ -1283,20 +1342,18 @@ export const CustomInstrumentsBoard: React.FC<CustomInstrumentsBoardProps> = ({
                     </div>
                   </div>
                 ) : (
-                  <div className="grid grid-cols-2 xs:grid-cols-3 sm:grid-cols-4 gap-2.5 py-2 w-full min-h-[240px]">
+                  <div className="grid grid-cols-2 xs:grid-cols-3 sm:grid-cols-4 gap-2.5 py-2 w-full min-h-[240px] touch-manipulation">
                     {getPercussionPadsForInstrument(selectedInst.id).map((pad) => {
-                      const isActive = activeKeyFlash === pad.name;
                       return (
                         <button
                           key={pad.type}
+                          ref={(el) => {
+                            keyElementRefs.current[pad.name] = el;
+                          }}
                           type="button"
                           id={`percussion-pad-${pad.type}`}
                           onPointerDown={() => playAndRecordNote(pad.name, pad.type, pad.type)}
-                          className={`group flex flex-col items-center justify-center gap-1 p-3 rounded-2xl border-2 transition-all cursor-pointer h-[84px] select-none relative ${
-                            isActive
-                              ? "bg-blue-600/30 border-blue-400 scale-95 shadow-lg shadow-blue-900/40"
-                              : "bg-slate-800/90 hover:bg-slate-800 border-slate-700 hover:border-blue-500"
-                          }`}
+                          className="group flex flex-col items-center justify-center gap-1 p-3 rounded-2xl border-2 transition-transform duration-75 cursor-pointer h-[84px] select-none relative bg-slate-800/90 hover:bg-slate-800 border-slate-700 hover:border-blue-500 data-[flash=true]:bg-blue-600/30 data-[flash=true]:border-blue-400 data-[flash=true]:scale-95 data-[flash=true]:shadow-lg data-[flash=true]:shadow-blue-900/40"
                         >
                           <span className="absolute top-1.5 right-2 text-[9px] font-mono text-slate-500">{pad.hotkey}</span>
                           <span className="text-sm sm:text-base font-black text-slate-100">{pad.noteName}</span>
@@ -1321,33 +1378,29 @@ export const CustomInstrumentsBoard: React.FC<CustomInstrumentsBoardProps> = ({
                       ✨ Strum All
                     </button>
                   </div>
-                  <div className="flex flex-col gap-2">
+                  <div className="flex flex-col gap-2 touch-none">
                     {STRING_FRETS.map((str, idx) => {
                       const freq = getNoteFreq(str.note) * str.mult;
-                      const isActive = activeKeyFlash === str.note;
                       return (
                         <button
                           key={idx}
+                          ref={(el) => {
+                            keyElementRefs.current[str.note] = el;
+                          }}
                           type="button"
                           id={`string-fret-line-${idx}`}
                           onPointerDown={() => {
                             isPointerDownRef.current = true;
                             playAndRecordNote(str.note, freq);
                           }}
-                          onPointerEnter={() => {
-                            if (isPointerDownRef.current) playAndRecordNote(str.note, freq);
+                          onPointerEnter={(e) => {
+                            if (isPointerDownRef.current && (e.buttons === 1 || e.pointerType === "touch")) {
+                              playAndRecordNote(str.note, freq);
+                            }
                           }}
-                          className={`group relative flex items-center justify-between w-full h-9 px-4 rounded-xl border transition-all cursor-pointer overflow-hidden select-none ${
-                            isActive
-                              ? "bg-amber-950/60 border-amber-400"
-                              : "bg-slate-950 hover:bg-slate-900 border-slate-800 hover:border-amber-500/70"
-                          }`}
+                          className="group relative flex items-center justify-between w-full h-9 px-4 rounded-xl border transition-colors duration-75 cursor-pointer overflow-hidden select-none bg-slate-950 hover:bg-slate-900 border-slate-800 hover:border-amber-500/70 data-[flash=true]:bg-amber-950/60 data-[flash=true]:border-amber-400"
                         >
-                          <div
-                            className={`absolute inset-x-0 top-1/2 -translate-y-1/2 h-[2px] ${
-                              isActive ? "bg-amber-400 animate-vibrate" : "bg-slate-700 group-hover:bg-amber-500"
-                            }`}
-                          />
+                          <div className="absolute inset-x-0 top-1/2 -translate-y-1/2 h-[2px] bg-slate-700 group-hover:bg-amber-500 group-data-[flash=true]:bg-amber-400 group-data-[flash=true]:animate-vibrate" />
                           <span className="z-10 text-[11px] font-bold text-slate-300 group-hover:text-amber-300 bg-slate-950/80 px-1.5 rounded">
                             {str.label}
                           </span>
@@ -1363,32 +1416,28 @@ export const CustomInstrumentsBoard: React.FC<CustomInstrumentsBoardProps> = ({
               ) : (
                 <div className="flex flex-col items-center justify-center py-4 min-h-[220px] w-full">
                   <div className="w-full overflow-x-auto pb-2">
-                    <div className="relative flex w-[640px] sm:w-full max-w-xl mx-auto h-[178px] bg-slate-950 rounded-xl p-1.5 border border-slate-800 select-none shrink-0 mb-1">
-                      {KEYBOARD_KEYS.map((keyboardKey, keyIdx) => {
-                        const whiteCountBefore = KEYBOARD_KEYS.slice(0, keyIdx).filter((k) => !k.isBlack).length;
-                        const totalWhiteKeys = KEYBOARD_KEYS.filter((k) => !k.isBlack).length;
-                        const isActive = activeKeyFlash === keyboardKey.keyName;
-
+                    <div className="relative flex w-[640px] sm:w-full max-w-xl mx-auto h-[178px] bg-slate-950 rounded-xl p-1.5 border border-slate-800 select-none shrink-0 mb-1 touch-none">
+                      {KEYBOARD_LAYOUT.map((keyboardKey) => {
                         if (keyboardKey.isBlack) {
-                          const leftPct = (whiteCountBefore / totalWhiteKeys) * 100;
                           return (
                             <button
-                              key={keyIdx}
+                              key={keyboardKey.keyIdx}
+                              ref={(el) => {
+                                keyElementRefs.current[keyboardKey.keyName] = el;
+                              }}
                               type="button"
                               id={`piano-black-key-${keyboardKey.keyName}`}
                               onPointerDown={() => {
                                 isPointerDownRef.current = true;
                                 playAndRecordNote(keyboardKey.keyName, getNoteFreq(keyboardKey.keyName));
                               }}
-                              onPointerEnter={() => {
-                                if (isPointerDownRef.current) playAndRecordNote(keyboardKey.keyName, getNoteFreq(keyboardKey.keyName));
+                              onPointerEnter={(e) => {
+                                if (isPointerDownRef.current && (e.buttons === 1 || e.pointerType === "touch")) {
+                                  playAndRecordNote(keyboardKey.keyName, getNoteFreq(keyboardKey.keyName));
+                                }
                               }}
-                              className={`absolute z-20 border w-7 h-[98px] rounded-b-lg flex flex-col justify-end pb-2 items-center cursor-pointer shadow-lg transition-all -translate-x-1/2 ${
-                                isActive
-                                  ? "bg-blue-600 border-blue-300 translate-y-0.5"
-                                  : "bg-slate-950 hover:bg-slate-800 border-slate-700"
-                              }`}
-                              style={{ left: `${leftPct}%` }}
+                              className="absolute z-20 border w-7 h-[98px] rounded-b-lg flex flex-col justify-end pb-2 items-center cursor-pointer shadow-lg transition-transform duration-75 -translate-x-1/2 bg-slate-950 hover:bg-slate-800 border-slate-700 data-[flash=true]:bg-blue-600 data-[flash=true]:border-blue-300 data-[flash=true]:translate-y-0.5"
+                              style={{ left: `${keyboardKey.leftPct}%` }}
                             >
                               {showSargam && (
                                 <span className="text-[8px] font-bold text-amber-300 mb-0.5">{keyboardKey.sargam}</span>
@@ -1400,19 +1449,22 @@ export const CustomInstrumentsBoard: React.FC<CustomInstrumentsBoardProps> = ({
 
                         return (
                           <button
-                            key={keyIdx}
+                            key={keyboardKey.keyIdx}
+                            ref={(el) => {
+                              keyElementRefs.current[keyboardKey.keyName] = el;
+                            }}
                             type="button"
                             id={`piano-white-key-${keyboardKey.keyName}`}
                             onPointerDown={() => {
                               isPointerDownRef.current = true;
                               playAndRecordNote(keyboardKey.keyName, getNoteFreq(keyboardKey.keyName));
                             }}
-                            onPointerEnter={() => {
-                              if (isPointerDownRef.current) playAndRecordNote(keyboardKey.keyName, getNoteFreq(keyboardKey.keyName));
+                            onPointerEnter={(e) => {
+                              if (isPointerDownRef.current && (e.buttons === 1 || e.pointerType === "touch")) {
+                                playAndRecordNote(keyboardKey.keyName, getNoteFreq(keyboardKey.keyName));
+                              }
                             }}
-                            className={`flex-1 border-r border-slate-300 last:border-0 rounded-b-lg flex flex-col justify-end pb-2.5 items-center gap-0.5 cursor-pointer shadow transition-all ${
-                              isActive ? "bg-blue-200 translate-y-0.5" : "bg-white hover:bg-slate-100"
-                            }`}
+                            className="flex-1 border-r border-slate-300 last:border-0 rounded-b-lg flex flex-col justify-end pb-2.5 items-center gap-0.5 cursor-pointer shadow transition-transform duration-75 bg-white hover:bg-slate-100 data-[flash=true]:bg-blue-200 data-[flash=true]:translate-y-0.5"
                           >
                             {showSargam && (
                               <span className="text-[9px] font-bold text-indigo-600 select-none">{keyboardKey.sargam}</span>

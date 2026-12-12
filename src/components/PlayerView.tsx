@@ -169,6 +169,7 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
   const [playProgress, setPlayProgress] = useState(0);
 
   const playbackSourceRef = useRef<AudioBufferSourceNode | null>(null);
+  const playbackGainRef = useRef<GainNode | null>(null);
   const playStartTimeRef = useRef<number>(0);
   const pausedTimeOffsetRef = useRef<number>(0);
   const progressIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -261,13 +262,33 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
     };
   }, [bakedBuffer]);
 
+  const fadeAndStopPlaybackNodes = () => {
+    const src = playbackSourceRef.current;
+    const gain = playbackGainRef.current;
+    playbackSourceRef.current = null;
+    playbackGainRef.current = null;
+    if (!src) return;
+    try {
+      const ctx = engine.getContext();
+      const now = ctx.currentTime;
+      if (gain) {
+        gain.gain.cancelScheduledValues(now);
+        gain.gain.setValueAtTime(Math.max(0.0001, gain.gain.value), now);
+        gain.gain.linearRampToValueAtTime(0.0001, now + 0.012);
+        src.stop(now + 0.015);
+      } else {
+        src.stop();
+      }
+      setTimeout(() => {
+        try { src.disconnect(); } catch {}
+        try { gain?.disconnect(); } catch {}
+      }, 30);
+    } catch {}
+  };
+
   const startPlayback = (overrideOffset?: number) => {
     if (!activeBuffer) return;
-    if (playbackSourceRef.current) {
-      try {
-        playbackSourceRef.current.stop();
-      } catch {}
-    }
+    fadeAndStopPlaybackNodes();
     if (progressIntervalRef.current) {
       clearInterval(progressIntervalRef.current);
       progressIntervalRef.current = null;
@@ -281,16 +302,13 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
     const source = ctx.createBufferSource();
     source.buffer = activeBuffer;
 
+    const now = ctx.currentTime + 0.004;
     const masterGain = ctx.createGain();
-    masterGain.gain.setValueAtTime(1.0, ctx.currentTime);
+    masterGain.gain.setValueAtTime(0.0001, now);
+    masterGain.gain.linearRampToValueAtTime(1.0, now + 0.008);
 
-    const analyser = engine.getAnalyser();
-    if (analyser) {
-      source.connect(masterGain);
-      masterGain.connect(analyser);
-    } else {
-      source.connect(ctx.destination);
-    }
+    source.connect(masterGain);
+    masterGain.connect(engine.getMasterInput());
 
     const startPos = Math.max(
       0,
@@ -300,10 +318,11 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
       )
     );
     pausedTimeOffsetRef.current = startPos;
-    source.start(ctx.currentTime, startPos);
+    source.start(now, startPos);
 
     playbackSourceRef.current = source;
-    playStartTimeRef.current = ctx.currentTime - startPos;
+    playbackGainRef.current = masterGain;
+    playStartTimeRef.current = now - startPos;
     setIsPlaying(true);
 
     progressIntervalRef.current = setInterval(() => {
@@ -313,16 +332,14 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
       } else {
         setPlayProgress(elapsed);
       }
-    }, 50);
+    }, 80);
   };
 
   const pausePlayback = () => {
     if (isPlaying && playbackSourceRef.current) {
       const ctx = engine.getContext();
       pausedTimeOffsetRef.current = ctx.currentTime - playStartTimeRef.current;
-      try {
-        playbackSourceRef.current.stop();
-      } catch {}
+      fadeAndStopPlaybackNodes();
       if (progressIntervalRef.current) {
         clearInterval(progressIntervalRef.current);
         progressIntervalRef.current = null;
@@ -332,12 +349,7 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
   };
 
   const stopPlayback = () => {
-    if (playbackSourceRef.current) {
-      try {
-        playbackSourceRef.current.stop();
-      } catch {}
-      playbackSourceRef.current = null;
-    }
+    fadeAndStopPlaybackNodes();
     if (progressIntervalRef.current) {
       clearInterval(progressIntervalRef.current);
       progressIntervalRef.current = null;
