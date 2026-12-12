@@ -317,108 +317,267 @@ export function getPercussionDecay(id: string): number {
   }
 }
 
+interface ActiveVoiceHandle {
+  id: number;
+  steal: () => void;
+}
+
+interface SynthBusState {
+  compInput: GainNode;
+  boostFilter: BiquadFilterNode;
+  polyTrimGain: GainNode;
+  outputGain: GainNode;
+  chorusSend: GainNode;
+  spaceSends: Record<"hall" | "temple" | "space", GainNode>;
+  currentDest: AudioNode | null;
+  lastBooster: HarmonicBoosterPreset | null;
+}
+
+const MAX_LIVE_VOICES = 14;
+const synthBusMap = new WeakMap<BaseAudioContext, SynthBusState>();
+const activeVoicesMap = new WeakMap<BaseAudioContext, ActiveVoiceHandle[]>();
+let nextVoiceHandleId = 1;
+
+function isLiveAudioContext(ctx: BaseAudioContext): ctx is AudioContext {
+  return !("startRendering" in ctx);
+}
+
+function resolveSafeStartTime(ctx: BaseAudioContext, scheduledStartTime?: number): number {
+  if (isLiveAudioContext(ctx)) {
+    const floorTime = ctx.currentTime + 0.005;
+    return scheduledStartTime !== undefined ? Math.max(floorTime, scheduledStartTime) : floorTime;
+  }
+  return Math.max(0, scheduledStartTime ?? 0);
+}
+
+function createSoftClipCurve(): Float32Array {
+  const n = 2048;
+  const curve = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    const x = (i * 2) / (n - 1) - 1;
+    // Linear up to +/-0.82, smooth asymptotic ceiling under +/-0.96
+    if (Math.abs(x) <= 0.82) {
+      curve[i] = x;
+    } else {
+      const sign = x < 0 ? -1 : 1;
+      const excess = (Math.abs(x) - 0.82) / 0.18;
+      curve[i] = sign * (0.82 + 0.14 * Math.tanh(excess * 1.4));
+    }
+  }
+  return curve;
+}
+
+let sharedSoftClipCurve: Float32Array | null = null;
+
+function createSpaceSend(
+  ctx: BaseAudioContext,
+  target: AudioNode,
+  delayTimeSec: number,
+  feedbackGainVal: number,
+  wetLevel: number,
+  filterCutoffHz: number
+): GainNode {
+  const sendGain = ctx.createGain();
+  sendGain.gain.value = 1.0;
+
+  const hp = ctx.createBiquadFilter();
+  hp.type = "highpass";
+  hp.frequency.value = 120;
+
+  const filter = ctx.createBiquadFilter();
+  filter.type = "lowpass";
+  filter.frequency.value = filterCutoffHz;
+
+  const delay = ctx.createDelay(1.5);
+  delay.delayTime.value = delayTimeSec;
+
+  const feedback = ctx.createGain();
+  feedback.gain.value = feedbackGainVal;
+
+  const wetOut = ctx.createGain();
+  wetOut.gain.value = wetLevel;
+
+  sendGain.connect(hp);
+  hp.connect(filter);
+  filter.connect(delay);
+  delay.connect(feedback);
+  feedback.connect(delay);
+  delay.connect(wetOut);
+  wetOut.connect(target);
+
+  return sendGain;
+}
+
+function getOrCreateSynthBus(ctx: BaseAudioContext, destination: AudioNode): SynthBusState {
+  const existing = synthBusMap.get(ctx);
+  if (existing) {
+    if (existing.currentDest !== destination) {
+      try {
+        existing.outputGain.disconnect();
+      } catch {}
+      existing.outputGain.connect(destination);
+      existing.currentDest = destination;
+    }
+    return existing;
+  }
+
+  const compInput = ctx.createGain();
+  compInput.gain.value = 1.0;
+
+  const boostFilter = ctx.createBiquadFilter();
+  boostFilter.type = "peaking";
+  boostFilter.frequency.value = 1000;
+  boostFilter.gain.value = 0;
+
+  const polyTrimGain = ctx.createGain();
+  polyTrimGain.gain.value = 1.0;
+
+  // Single shared soft-knee synth bus compressor so fast polyphony never clips or pumps
+  const comp = ctx.createDynamicsCompressor();
+  comp.threshold.value = -5.5;
+  comp.knee.value = 14;
+  comp.ratio.value = 6;
+  comp.attack.value = 0.003;
+  comp.release.value = 0.14;
+
+  // Transparent safety soft-clipper
+  const shaper = ctx.createWaveShaper();
+  if (!sharedSoftClipCurve) {
+    sharedSoftClipCurve = createSoftClipCurve();
+  }
+  shaper.curve = sharedSoftClipCurve;
+  shaper.oversample = "2x";
+
+  const outputGain = ctx.createGain();
+  outputGain.gain.value = 1.0;
+
+  compInput.connect(boostFilter);
+  boostFilter.connect(polyTrimGain);
+  polyTrimGain.connect(comp);
+  comp.connect(shaper);
+  shaper.connect(outputGain);
+  outputGain.connect(destination);
+
+  // Single shared Stereo Chorus micro-delay send
+  const chorusSend = ctx.createGain();
+  chorusSend.gain.value = 1.0;
+  const chorusDelay = ctx.createDelay(0.1);
+  chorusDelay.delayTime.value = 0.016;
+  const chorusWet = ctx.createGain();
+  chorusWet.gain.value = 0.22;
+  const chorusPanner = ctx.createStereoPanner();
+  chorusPanner.pan.value = 0.45;
+  chorusSend.connect(chorusDelay);
+  chorusDelay.connect(chorusWet);
+  chorusWet.connect(chorusPanner);
+  chorusPanner.connect(compInput);
+
+  // Shared Acoustic Spaces (bounded feedback & highpassed wet return)
+  const spaceSends: Record<"hall" | "temple" | "space", GainNode> = {
+    hall: createSpaceSend(ctx, compInput, 0.24, 0.20, 0.18, 2400),
+    temple: createSpaceSend(ctx, compInput, 0.42, 0.28, 0.24, 1400),
+    space: createSpaceSend(ctx, compInput, 0.56, 0.35, 0.28, 4800),
+  };
+
+  const state: SynthBusState = {
+    compInput,
+    boostFilter,
+    polyTrimGain,
+    outputGain,
+    chorusSend,
+    spaceSends,
+    currentDest: destination,
+    lastBooster: null,
+  };
+  synthBusMap.set(ctx, state);
+  return state;
+}
+
+function updateBusPolyTrim(ctx: BaseAudioContext, bus: SynthBusState) {
+  if (!isLiveAudioContext(ctx)) return;
+  const queue = activeVoicesMap.get(ctx);
+  const count = queue ? queue.length : 0;
+  const targetTrim = count <= 2 ? 1.0 : Math.max(0.38, 1 / Math.sqrt(count - 1));
+  bus.polyTrimGain.gain.setTargetAtTime(targetTrim, ctx.currentTime, 0.015);
+}
+
+function registerLiveVoice(ctx: BaseAudioContext, bus: SynthBusState, stealFn: () => void): () => void {
+  if (!isLiveAudioContext(ctx)) return () => {};
+  let queue = activeVoicesMap.get(ctx);
+  if (!queue) {
+    queue = [];
+    activeVoicesMap.set(ctx, queue);
+  }
+  while (queue.length >= MAX_LIVE_VOICES) {
+    const oldest = queue.shift();
+    if (oldest) {
+      try {
+        oldest.steal();
+      } catch {}
+    }
+  }
+  const id = nextVoiceHandleId++;
+  queue.push({ id, steal: stealFn });
+  updateBusPolyTrim(ctx, bus);
+
+  return () => {
+    const cur = activeVoicesMap.get(ctx);
+    if (!cur) return;
+    const idx = cur.findIndex((v) => v.id === id);
+    if (idx !== -1) {
+      cur.splice(idx, 1);
+      updateBusPolyTrim(ctx, bus);
+    }
+  };
+}
+
 function routeInstrumentMaster(
   ctx: BaseAudioContext,
   inputNode: AudioNode,
   destination: AudioNode,
   time: number,
   opts: SynthOptions
-) {
-  let currentNode: AudioNode = inputNode;
+): { voiceBusOut: GainNode; bus: SynthBusState } {
+  const bus = getOrCreateSynthBus(ctx, destination);
 
-  // Soft-knee instrument bus limiter so polyphonic chords never clip
-  const comp = ctx.createDynamicsCompressor();
-  comp.threshold.setValueAtTime(-6, time);
-  comp.knee.setValueAtTime(10, time);
-  comp.ratio.setValueAtTime(6, time);
-  comp.attack.setValueAtTime(0.003, time);
-  comp.release.setValueAtTime(0.12, time);
-  currentNode.connect(comp);
-  currentNode = comp;
-
-  // Optional Stereo Chorus shimmer (Haas/modulated micro-delay)
-  if (opts.stereoChorus) {
-    try {
-      const chorusDelay = ctx.createDelay(0.1);
-      chorusDelay.delayTime.setValueAtTime(0.016, time);
-      const chorusWet = ctx.createGain();
-      chorusWet.gain.setValueAtTime(0.28, time);
-      const panner = ctx.createStereoPanner();
-      panner.pan.setValueAtTime(0.45, time);
-      currentNode.connect(chorusDelay);
-      chorusDelay.connect(chorusWet);
-      chorusWet.connect(panner);
-      panner.connect(destination);
-    } catch {}
-  }
-
-  // Harmonic EQ Booster
-  if (opts.harmonicBooster !== "none") {
-    try {
-      const eqFilter = ctx.createBiquadFilter();
-      if (opts.harmonicBooster === "bass") {
-        eqFilter.type = "lowshelf";
-        eqFilter.frequency.setValueAtTime(100, time);
-        eqFilter.gain.setValueAtTime(7.0, time);
-      } else if (opts.harmonicBooster === "sparkles") {
-        eqFilter.type = "highshelf";
-        eqFilter.frequency.setValueAtTime(5500, time);
-        eqFilter.gain.setValueAtTime(6.5, time);
-      } else if (opts.harmonicBooster === "warmth") {
-        eqFilter.type = "peaking";
-        eqFilter.frequency.setValueAtTime(800, time);
-        eqFilter.Q.setValueAtTime(1.1, time);
-        eqFilter.gain.setValueAtTime(5.0, time);
-      }
-      currentNode.connect(eqFilter);
-      currentNode = eqFilter;
-    } catch {}
-  }
-
-  if (opts.acousticSpace === "dry") {
-    currentNode.connect(destination);
-    return;
-  }
-
-  try {
-    const delay = ctx.createDelay(1.5);
-    const feedback = ctx.createGain();
-    const wetGain = ctx.createGain();
-    const delayFilter = ctx.createBiquadFilter();
-
-    let delayTimeSec = 0.24;
-    let feedbackGainVal = 0.24;
-    let wetLevel = 0.25;
-    let filterCutoffHz = 2400;
-
-    if (opts.acousticSpace === "temple") {
-      delayTimeSec = 0.42;
-      feedbackGainVal = 0.38;
-      wetLevel = 0.34;
-      filterCutoffHz = 1400;
-    } else if (opts.acousticSpace === "space") {
-      delayTimeSec = 0.56;
-      feedbackGainVal = 0.48;
-      wetLevel = 0.38;
-      filterCutoffHz = 5000;
+  if (bus.lastBooster !== opts.harmonicBooster) {
+    bus.lastBooster = opts.harmonicBooster;
+    const now = isLiveAudioContext(ctx) ? ctx.currentTime : time;
+    if (opts.harmonicBooster === "bass") {
+      bus.boostFilter.type = "lowshelf";
+      bus.boostFilter.frequency.setValueAtTime(100, now);
+      bus.boostFilter.gain.setValueAtTime(5.0, now);
+    } else if (opts.harmonicBooster === "sparkles") {
+      bus.boostFilter.type = "highshelf";
+      bus.boostFilter.frequency.setValueAtTime(5500, now);
+      bus.boostFilter.gain.setValueAtTime(4.5, now);
+    } else if (opts.harmonicBooster === "warmth") {
+      bus.boostFilter.type = "peaking";
+      bus.boostFilter.frequency.setValueAtTime(800, now);
+      bus.boostFilter.Q.setValueAtTime(1.1, now);
+      bus.boostFilter.gain.setValueAtTime(4.0, now);
+    } else {
+      bus.boostFilter.type = "peaking";
+      bus.boostFilter.gain.setValueAtTime(0, now);
     }
-
-    delay.delayTime.setValueAtTime(delayTimeSec, time);
-    feedback.gain.setValueAtTime(feedbackGainVal, time);
-    wetGain.gain.setValueAtTime(wetLevel, time);
-    delayFilter.type = "lowpass";
-    delayFilter.frequency.setValueAtTime(filterCutoffHz, time);
-
-    currentNode.connect(destination);
-    currentNode.connect(delayFilter);
-    delayFilter.connect(delay);
-    delay.connect(feedback);
-    feedback.connect(delay);
-    delay.connect(wetGain);
-    wetGain.connect(destination);
-  } catch {
-    currentNode.connect(destination);
   }
+
+  const voiceBusOut = ctx.createGain();
+  voiceBusOut.gain.setValueAtTime(1.0, time);
+  inputNode.connect(voiceBusOut);
+
+  voiceBusOut.connect(bus.compInput);
+  if (opts.stereoChorus) {
+    voiceBusOut.connect(bus.chorusSend);
+  }
+  if (opts.acousticSpace !== "dry") {
+    const spaceSend = bus.spaceSends[opts.acousticSpace];
+    if (spaceSend) {
+      voiceBusOut.connect(spaceSend);
+    }
+  }
+
+  return { voiceBusOut, bus };
 }
 
 export function synthesizeInstrumentNote(
@@ -430,12 +589,12 @@ export function synthesizeInstrumentNote(
   scheduledStartTime?: number,
   sustainScale: number = 1.0
 ): () => void {
-  const time = scheduledStartTime !== undefined ? scheduledStartTime : ctx.currentTime;
+  const time = resolveSafeStartTime(ctx, scheduledStartTime);
   const gainNode = ctx.createGain();
   const filterNode = ctx.createBiquadFilter();
 
   const connectorNode = destinationNodeRef || ctx.destination;
-  routeInstrumentMaster(ctx, gainNode, connectorNode, time, opts);
+  const { voiceBusOut, bus } = routeInstrumentMaster(ctx, gainNode, connectorNode, time, opts);
 
   const sources: (OscillatorNode | AudioBufferSourceNode)[] = [];
   const reg = <T extends OscillatorNode | AudioBufferSourceNode>(node: T): T => {
@@ -449,9 +608,10 @@ export function synthesizeInstrumentNote(
 
   // Smooth anti-click 4ms attack envelope helper
   const setPunchEnvelope = (peakGain: number, totalDur: number, attackSec: number = 0.005) => {
+    const endT = time + Math.max(attackSec + 0.05, totalDur);
     gainNode.gain.setValueAtTime(0.0001, time);
     gainNode.gain.linearRampToValueAtTime(peakGain, time + attackSec);
-    gainNode.gain.exponentialRampToValueAtTime(0.001, time + Math.max(attackSec + 0.05, totalDur));
+    gainNode.gain.exponentialRampToValueAtTime(0.001, endT);
   };
 
   if (instId === "grand_piano" || instId === "music_box") {
@@ -508,7 +668,8 @@ export function synthesizeInstrumentNote(
     tineGain.gain.exponentialRampToValueAtTime(0.002, time + 0.25);
 
     trem.frequency.setValueAtTime(4.5, time);
-    tremGain.gain.setValueAtTime(0.05, time);
+    tremGain.gain.setValueAtTime(0.04, time);
+    tremGain.gain.exponentialRampToValueAtTime(0.0001, time + 1.5 * decayScale);
     trem.connect(tremGain);
     tremGain.connect(gainNode.gain);
 
@@ -613,7 +774,8 @@ export function synthesizeInstrumentNote(
     osc3.type = "triangle"; osc3.frequency.setValueAtTime(frequency * 0.5, time);
 
     vibrator.frequency.setValueAtTime(4.8, time);
-    vibGain.gain.setValueAtTime(0.06, time);
+    vibGain.gain.setValueAtTime(0.045, time);
+    vibGain.gain.exponentialRampToValueAtTime(0.0001, time + maxDuration * 0.85);
     vibrator.connect(vibGain); vibGain.connect(gainNode.gain);
 
     filterNode.type = "bandpass";
@@ -659,7 +821,8 @@ export function synthesizeInstrumentNote(
     osc1.type = "sine"; osc1.frequency.setValueAtTime(frequency, time);
     osc2.type = "sine"; osc2.frequency.setValueAtTime(frequency * 2.0, time);
     tremolo.frequency.setValueAtTime(activeVibRate, time);
-    tremoloGain.gain.setValueAtTime(0.1, time);
+    tremoloGain.gain.setValueAtTime(0.08, time);
+    tremoloGain.gain.exponentialRampToValueAtTime(0.0001, time + 2.1 * decayScale);
     tremolo.connect(tremoloGain); tremoloGain.connect(gainNode.gain);
 
     filterNode.type = "lowpass"; filterNode.frequency.setValueAtTime(3000, time);
@@ -916,7 +1079,8 @@ export function synthesizeInstrumentNote(
     const vibrato = reg(ctx.createOscillator());
     const vibGain = ctx.createGain();
     vibrato.frequency.setValueAtTime(activeVibRate * 1.25, time);
-    vibGain.gain.setValueAtTime(0.06, time);
+    vibGain.gain.setValueAtTime(0.045, time);
+    vibGain.gain.exponentialRampToValueAtTime(0.0001, time + 1.5 * decayScale);
     vibrato.connect(vibGain); vibGain.connect(gainNode.gain);
 
     osc1.connect(filterNode); osc2.connect(filterNode);
@@ -992,21 +1156,45 @@ export function synthesizeInstrumentNote(
   }
 
   const stopTime = time + maxDuration + 0.5;
+  let cleanedUp = false;
+  let unregisterVoice: () => void = () => {};
+
+  const cleanupVoice = () => {
+    if (cleanedUp) return;
+    cleanedUp = true;
+    unregisterVoice();
+    try { voiceBusOut.disconnect(); } catch {}
+    try { gainNode.disconnect(); } catch {}
+    try { filterNode.disconnect(); } catch {}
+    sources.forEach((src) => {
+      try { src.disconnect(); } catch {}
+    });
+  };
+
+  const stopWithFade = () => {
+    if (cleanedUp) return;
+    const now = ctx.currentTime;
+    try {
+      voiceBusOut.gain.cancelScheduledValues(now);
+      voiceBusOut.gain.setValueAtTime(Math.max(0.0001, voiceBusOut.gain.value), now);
+      voiceBusOut.gain.linearRampToValueAtTime(0.0001, now + 0.018);
+      sources.forEach((src) => {
+        try { src.stop(now + 0.022); } catch {}
+      });
+    } catch {}
+    setTimeout(cleanupVoice, 28);
+  };
+
+  unregisterVoice = registerLiveVoice(ctx, bus, stopWithFade);
+
   sources.forEach((src) => {
     try { src.stop(stopTime); } catch {}
   });
+  if (isLiveAudioContext(ctx) && sources.length > 0) {
+    sources[0].onended = cleanupVoice;
+  }
 
-  return () => {
-    try {
-      gainNode.gain.cancelScheduledValues(ctx.currentTime);
-      gainNode.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + 0.05);
-    } catch {}
-    setTimeout(() => {
-      sources.forEach((src) => {
-        try { src.stop(); } catch {}
-      });
-    }, 50);
-  };
+  return stopWithFade;
 }
 
 export function synthesizePercussionHit(
@@ -1017,12 +1205,12 @@ export function synthesizePercussionHit(
   destinationNodeRef: AudioNode | null = null,
   scheduledStartTime?: number
 ): () => void {
-  const time = scheduledStartTime !== undefined ? scheduledStartTime : ctx.currentTime;
+  const time = resolveSafeStartTime(ctx, scheduledStartTime);
   const gainNode = ctx.createGain();
   const filterNode = ctx.createBiquadFilter();
 
   const dest = destinationNodeRef || ctx.destination;
-  routeInstrumentMaster(ctx, gainNode, dest, time, opts);
+  const { voiceBusOut, bus } = routeInstrumentMaster(ctx, gainNode, dest, time, opts);
 
   const sources: (OscillatorNode | AudioBufferSourceNode)[] = [];
   const reg = <T extends OscillatorNode | AudioBufferSourceNode>(node: T): T => {
@@ -1293,19 +1481,43 @@ export function synthesizePercussionHit(
   }
 
   const stopTime = time + maxDuration + 0.4;
+  let cleanedUp = false;
+  let unregisterHit: () => void = () => {};
+
+  const cleanupHit = () => {
+    if (cleanedUp) return;
+    cleanedUp = true;
+    unregisterHit();
+    try { voiceBusOut.disconnect(); } catch {}
+    try { gainNode.disconnect(); } catch {}
+    try { filterNode.disconnect(); } catch {}
+    sources.forEach((src) => {
+      try { src.disconnect(); } catch {}
+    });
+  };
+
+  const stopWithFade = () => {
+    if (cleanedUp) return;
+    const now = ctx.currentTime;
+    try {
+      voiceBusOut.gain.cancelScheduledValues(now);
+      voiceBusOut.gain.setValueAtTime(Math.max(0.0001, voiceBusOut.gain.value), now);
+      voiceBusOut.gain.linearRampToValueAtTime(0.0001, now + 0.015);
+      sources.forEach((src) => {
+        try { src.stop(now + 0.02); } catch {}
+      });
+    } catch {}
+    setTimeout(cleanupHit, 25);
+  };
+
+  unregisterHit = registerLiveVoice(ctx, bus, stopWithFade);
+
   sources.forEach((src) => {
     try { src.stop(stopTime); } catch {}
   });
+  if (isLiveAudioContext(ctx) && sources.length > 0) {
+    sources[0].onended = cleanupHit;
+  }
 
-  return () => {
-    try {
-      gainNode.gain.cancelScheduledValues(ctx.currentTime);
-      gainNode.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + 0.05);
-    } catch {}
-    setTimeout(() => {
-      sources.forEach((src) => {
-        try { src.stop(); } catch {}
-      });
-    }, 50);
-  };
+  return stopWithFade;
 }

@@ -58,6 +58,7 @@ export class AudioEngine {
   private surroundGain: GainNode | null = null;
   private masterGain: GainNode | null = null;
   private masterLimiter: DynamicsCompressorNode | null = null;
+  private masterSoftClipper: WaveShaperNode | null = null;
   private masterVolumeValue: number = 1.0;
 
   // Track playing sources with their individual processing nodes
@@ -66,6 +67,8 @@ export class AudioEngine {
     source: AudioBufferSourceNode;
     gainNode: GainNode;
     panNode?: StereoPannerNode;
+    surroundPanner?: StereoPannerNode;
+    processedVoiceOut?: GainNode;
     eqFilters?: BiquadFilterNode[];
     lowShelf?: BiquadFilterNode;
     midPeak?: BiquadFilterNode;
@@ -87,7 +90,12 @@ export class AudioEngine {
     if (!this.ctx) {
       // @ts-ignore
       const AudioContextClass = window.AudioContext || window.webkitAudioContext;
-      this.ctx = new AudioContextClass();
+      try {
+        // Balanced buffer sizing avoids Windows/Chrome callback underruns during multi-track + rapid synth play
+        this.ctx = new AudioContextClass({ latencyHint: "balanced" });
+      } catch {
+        this.ctx = new AudioContextClass();
+      }
     }
     return this.ctx;
   }
@@ -104,24 +112,51 @@ export class AudioEngine {
     return this.analyserNode;
   }
 
+  public getMasterInput(): AudioNode {
+    const ctx = this.getContext();
+    this.ensureMasterBus(ctx);
+    return this.masterGain!;
+  }
+
+  private createSoftClipCurve(): Float32Array {
+    const n = 2048;
+    const curve = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
+      const x = (i * 2) / (n - 1) - 1;
+      if (Math.abs(x) <= 0.84) {
+        curve[i] = x;
+      } else {
+        const sign = x < 0 ? -1 : 1;
+        const excess = (Math.abs(x) - 0.84) / 0.16;
+        curve[i] = sign * (0.84 + 0.12 * Math.tanh(excess * 1.4));
+      }
+    }
+    return curve;
+  }
+
   private ensureMasterBus(ctx: AudioContext) {
     if (!this.masterGain) {
       this.masterGain = ctx.createGain();
-      this.masterGain.gain.setValueAtTime(this.masterVolumeValue, ctx.currentTime);
+      this.masterGain.gain.setValueAtTime(this.masterVolumeValue * 0.88, ctx.currentTime);
 
-      // Gentle mastering limiter to prevent multi-track digital clipping
+      // Tight mastering limiter + transparent soft clipper to prevent multi-track DAC crackling
       this.masterLimiter = ctx.createDynamicsCompressor();
-      this.masterLimiter.threshold.setValueAtTime(-1.5, ctx.currentTime);
-      this.masterLimiter.knee.setValueAtTime(6, ctx.currentTime);
+      this.masterLimiter.threshold.setValueAtTime(-3.0, ctx.currentTime);
+      this.masterLimiter.knee.setValueAtTime(12, ctx.currentTime);
       this.masterLimiter.ratio.setValueAtTime(12, ctx.currentTime);
-      this.masterLimiter.attack.setValueAtTime(0.003, ctx.currentTime);
-      this.masterLimiter.release.setValueAtTime(0.15, ctx.currentTime);
+      this.masterLimiter.attack.setValueAtTime(0.002, ctx.currentTime);
+      this.masterLimiter.release.setValueAtTime(0.14, ctx.currentTime);
+
+      this.masterSoftClipper = ctx.createWaveShaper();
+      this.masterSoftClipper.curve = this.createSoftClipCurve();
+      this.masterSoftClipper.oversample = "2x";
 
       this.analyserNode = ctx.createAnalyser();
       this.analyserNode.fftSize = 128;
 
       this.masterGain.connect(this.masterLimiter);
-      this.masterLimiter.connect(this.analyserNode);
+      this.masterLimiter.connect(this.masterSoftClipper);
+      this.masterSoftClipper.connect(this.analyserNode);
       this.analyserNode.connect(ctx.destination);
     }
   }
@@ -129,7 +164,7 @@ export class AudioEngine {
   public setMasterVolume(vol: number) {
     this.masterVolumeValue = Math.max(0, Math.min(1.5, vol));
     if (this.masterGain && this.ctx) {
-      this.masterGain.gain.setTargetAtTime(this.masterVolumeValue, this.ctx.currentTime, 0.02);
+      this.masterGain.gain.setTargetAtTime(this.masterVolumeValue * 0.88, this.ctx.currentTime, 0.02);
     }
   }
 
@@ -189,15 +224,23 @@ export class AudioEngine {
       if (ctx.state === "suspended") {
         ctx.resume();
       }
-      const now = ctx.currentTime;
+      const busInput = this.getMasterInput();
+      const now = ctx.currentTime + 0.004;
       const osc = ctx.createOscillator();
       const gain = ctx.createGain();
       osc.type = "triangle";
       osc.frequency.setValueAtTime(accent ? 1320 : 880, now);
-      gain.gain.setValueAtTime(accent ? 0.28 : 0.16, now);
+      gain.gain.setValueAtTime(0.0001, now);
+      gain.gain.linearRampToValueAtTime(accent ? 0.26 : 0.15, now + 0.002);
       gain.gain.exponentialRampToValueAtTime(0.001, now + 0.055);
       osc.connect(gain);
-      gain.connect(ctx.destination);
+      gain.connect(busInput);
+      osc.onended = () => {
+        try {
+          osc.disconnect();
+          gain.disconnect();
+        } catch {}
+      };
       osc.start(now);
       osc.stop(now + 0.06);
     } catch {
@@ -1140,6 +1183,8 @@ export class AudioEngine {
       highShelf,
       surroundDelay,
       surroundGain,
+      surroundPanner: panner,
+      processedVoiceOut,
       voiceNodes,
     };
   }
@@ -1279,8 +1324,9 @@ export class AudioEngine {
       }
     }
 
+    const anchorTime = ctx.currentTime + 0.006;
     this.isCurrentlyPlayingTimeline = true;
-    this.timelineStartTime = ctx.currentTime - startPos;
+    this.timelineStartTime = anchorTime - startPos;
     this.timelinePauseOffset = startPos;
 
     const hasSolo = clips.some((c) => c.solo);
@@ -1306,10 +1352,10 @@ export class AudioEngine {
 
       const trackGain = ctx.createGain();
       const panNode = ctx.createStereoPanner();
-      panNode.pan.setValueAtTime(Math.max(-1, Math.min(1, clip.pan ?? 0)), ctx.currentTime);
+      panNode.pan.setValueAtTime(Math.max(-1, Math.min(1, clip.pan ?? 0)), anchorTime);
 
       // Calculate where inside clip to start playing based on current playing offset
-      let delayToPlay = 0; // seconds from now to call start()
+      let delayToPlay = 0; // seconds from anchor to call start()
       let startOffsetInClip = clip.startInCut; // offset inside actual clip sample array
 
       if (clipStartOnTimeline >= startPos) {
@@ -1319,18 +1365,20 @@ export class AudioEngine {
         startOffsetInClip += elapsedInsideClipOnTimeline * clip.speed;
       }
 
-      const absStart = ctx.currentTime + delayToPlay;
+      const absStart = anchorTime + delayToPlay;
       const fadeIn = Math.min(clip.fadeIn || 0, clipDurationOnTimeline * 0.45);
       const fadeOut = Math.min(clip.fadeOut || 0, clipDurationOnTimeline * 0.45);
-      const absEnd = ctx.currentTime + Math.max(0.01, clipEndOnTimeline - Math.max(startPos, clipStartOnTimeline));
+      const absEnd = anchorTime + Math.max(0.015, clipEndOnTimeline - Math.max(startPos, clipStartOnTimeline));
 
-      if (fadeIn > 0 && clipStartOnTimeline >= startPos) {
+      if (fadeIn > 0.005 && clipStartOnTimeline >= startPos) {
         trackGain.gain.setValueAtTime(0.0001, absStart);
         trackGain.gain.linearRampToValueAtTime(clipVol, absStart + fadeIn);
       } else {
-        trackGain.gain.setValueAtTime(clipVol, ctx.currentTime);
+        // 5ms anti-click ramp so mid-clip seeks/resumes start cleanly
+        trackGain.gain.setValueAtTime(0.0001, absStart);
+        trackGain.gain.linearRampToValueAtTime(clipVol, absStart + 0.005);
       }
-      if (fadeOut > 0 && absEnd - fadeOut > absStart) {
+      if (fadeOut > 0 && absEnd - fadeOut > absStart + 0.005) {
         trackGain.gain.setValueAtTime(clipVol, absEnd - fadeOut);
         trackGain.gain.linearRampToValueAtTime(0.0001, absEnd);
       }
@@ -1365,10 +1413,10 @@ export class AudioEngine {
       });
     });
 
-    const checkInterval = 50; // ms for smooth responsive needle & loop wrap
+    const checkInterval = 85; // Balanced UI refresh cadence prevents main-thread lag during playback
     this.timelineTimer = setInterval(() => {
       const currentPos = ctx.currentTime - this.timelineStartTime;
-      if (currentPos >= timelineLen) {
+      if (currentPos >= timelineLen - 0.015) {
         if (loopPlayback) {
           this.playTimeline(
             clips,
@@ -1398,15 +1446,53 @@ export class AudioEngine {
     }, checkInterval);
   }
 
+  private disconnectActiveEntry(entry: AudioEngine["activeSources"][number]) {
+    const safeDisc = (node?: AudioNode) => {
+      if (!node) return;
+      try {
+        node.disconnect();
+      } catch {}
+    };
+    safeDisc(entry.source);
+    safeDisc(entry.gainNode);
+    safeDisc(entry.panNode);
+    safeDisc(entry.surroundPanner);
+    safeDisc(entry.processedVoiceOut);
+    safeDisc(entry.lowShelf);
+    safeDisc(entry.midPeak);
+    safeDisc(entry.highShelf);
+    safeDisc(entry.surroundDelay);
+    safeDisc(entry.surroundGain);
+    entry.eqFilters?.forEach((f) => safeDisc(f));
+    if (entry.voiceNodes) {
+      Object.values(entry.voiceNodes).forEach((n) => safeDisc(n as AudioNode));
+    }
+  }
+
   public stopPlayingTimeline() {
     this.isCurrentlyPlayingTimeline = false;
     clearInterval(this.timelineTimer);
-    this.activeSources.forEach(({ source }) => {
-      try {
-        source.stop();
-      } catch (e) {}
-    });
+    const toStop = this.activeSources;
     this.activeSources = [];
+    if (toStop.length === 0) return;
+
+    const now = this.ctx ? this.ctx.currentTime : 0;
+    toStop.forEach((entry) => {
+      try {
+        if (this.ctx) {
+          entry.gainNode.gain.cancelScheduledValues(now);
+          entry.gainNode.gain.setValueAtTime(Math.max(0.0001, entry.gainNode.gain.value), now);
+          entry.gainNode.gain.linearRampToValueAtTime(0.0001, now + 0.012);
+          entry.source.stop(now + 0.016);
+        } else {
+          entry.source.stop();
+        }
+      } catch {}
+    });
+
+    setTimeout(() => {
+      toStop.forEach((entry) => this.disconnectActiveEntry(entry));
+    }, 45);
   }
 
   // Length calculation helper
