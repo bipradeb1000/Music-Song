@@ -52,7 +52,7 @@ export default defineConfig(() => {
           name: 'MUSIC & SONG EDITOR',
           short_name: 'MUSIC & SONG EDITOR',
           description:
-            'A professional multi-track web DAW to record, compose, equalize, and master music with 52+ virtual instruments and embedded ID3 lyrics.',
+            'A professional multi-track web DAW to record, compose, equalize, and master music with 65+ virtual instruments and embedded ID3 lyrics.',
           theme_color: '#020617',
           background_color: '#020617',
           display: 'standalone',
@@ -81,6 +81,7 @@ export default defineConfig(() => {
         },
         workbox: {
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
+          navigateFallbackDenylist: [/^\/api\//],
           runtimeCaching: [
             {
               urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,
