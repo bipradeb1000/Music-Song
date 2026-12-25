@@ -16,6 +16,7 @@ export interface VoiceNodes {
   toneComp: DynamicsCompressorNode;
   toneDelay: DelayNode;
   toneDelayGain: GainNode;
+  wetJunction: GainNode;
   // Echo settings
   echoDelay: DelayNode;
   echoFeedback: GainNode;
@@ -57,6 +58,7 @@ export class AudioEngine {
   private surroundDelay: DelayNode | null = null;
   private surroundGain: GainNode | null = null;
   private masterGain: GainNode | null = null;
+  private masterRumbleFilter: BiquadFilterNode | null = null;
   private masterLimiter: DynamicsCompressorNode | null = null;
   private masterSoftClipper: WaveShaperNode | null = null;
   private masterVolumeValue: number = 1.0;
@@ -123,12 +125,12 @@ export class AudioEngine {
     const curve = new Float32Array(n);
     for (let i = 0; i < n; i++) {
       const x = (i * 2) / (n - 1) - 1;
-      if (Math.abs(x) <= 0.84) {
+      if (Math.abs(x) <= 0.86) {
         curve[i] = x;
       } else {
         const sign = x < 0 ? -1 : 1;
-        const excess = (Math.abs(x) - 0.84) / 0.16;
-        curve[i] = sign * (0.84 + 0.12 * Math.tanh(excess * 1.4));
+        const excess = (Math.abs(x) - 0.86) / 0.14;
+        curve[i] = sign * (0.86 + 0.11 * Math.tanh(excess * 1.35));
       }
     }
     return curve;
@@ -139,13 +141,19 @@ export class AudioEngine {
       this.masterGain = ctx.createGain();
       this.masterGain.gain.setValueAtTime(this.masterVolumeValue * 0.88, ctx.currentTime);
 
-      // Tight mastering limiter + transparent soft clipper to prevent multi-track DAC crackling
+      // Transparent 28 Hz sub-rumble & DC-offset filter for cleaner, fresher multi-track headroom
+      this.masterRumbleFilter = ctx.createBiquadFilter();
+      this.masterRumbleFilter.type = "highpass";
+      this.masterRumbleFilter.frequency.setValueAtTime(28, ctx.currentTime);
+      this.masterRumbleFilter.Q.setValueAtTime(0.707, ctx.currentTime);
+
+      // Smooth soft-knee mastering limiter + transparent 2x oversampled soft clipper
       this.masterLimiter = ctx.createDynamicsCompressor();
-      this.masterLimiter.threshold.setValueAtTime(-3.0, ctx.currentTime);
-      this.masterLimiter.knee.setValueAtTime(12, ctx.currentTime);
-      this.masterLimiter.ratio.setValueAtTime(12, ctx.currentTime);
-      this.masterLimiter.attack.setValueAtTime(0.002, ctx.currentTime);
-      this.masterLimiter.release.setValueAtTime(0.14, ctx.currentTime);
+      this.masterLimiter.threshold.setValueAtTime(-2.5, ctx.currentTime);
+      this.masterLimiter.knee.setValueAtTime(16, ctx.currentTime);
+      this.masterLimiter.ratio.setValueAtTime(10, ctx.currentTime);
+      this.masterLimiter.attack.setValueAtTime(0.003, ctx.currentTime);
+      this.masterLimiter.release.setValueAtTime(0.16, ctx.currentTime);
 
       this.masterSoftClipper = ctx.createWaveShaper();
       this.masterSoftClipper.curve = this.createSoftClipCurve();
@@ -154,7 +162,8 @@ export class AudioEngine {
       this.analyserNode = ctx.createAnalyser();
       this.analyserNode.fftSize = 128;
 
-      this.masterGain.connect(this.masterLimiter);
+      this.masterGain.connect(this.masterRumbleFilter);
+      this.masterRumbleFilter.connect(this.masterLimiter);
       this.masterLimiter.connect(this.masterSoftClipper);
       this.masterSoftClipper.connect(this.analyserNode);
       this.analyserNode.connect(ctx.destination);
@@ -826,6 +835,9 @@ export class AudioEngine {
     const toneDelayGain = ctx.createGain();
     toneDelayGain.gain.setValueAtTime(0.0, time);
 
+    const wetJunction = ctx.createGain();
+    wetJunction.gain.setValueAtTime(1.0, time);
+
     // Echo Delay Path
     const echoDelay = ctx.createDelay(2.0);
     echoDelay.delayTime.setValueAtTime(0.38, time);
@@ -864,6 +876,7 @@ export class AudioEngine {
       toneComp,
       toneDelay,
       toneDelayGain,
+      wetJunction,
       echoDelay,
       echoFeedback,
       echoWet,
@@ -881,8 +894,6 @@ export class AudioEngine {
     output: AudioNode,
     n: VoiceNodes
   ) {
-    const ctx = n.dryGain.context;
-
     // DRY path: input -> dryGain -> output
     input.connect(n.dryGain);
     n.dryGain.connect(output);
@@ -902,26 +913,23 @@ export class AudioEngine {
     n.toneFilter2.connect(n.toneDelay);
     n.toneDelay.connect(n.toneDelayGain);
 
-    const wetJunction = ctx.createGain();
-    wetJunction.gain.setValueAtTime(1.0, ctx.currentTime);
-
-    n.toneComp.connect(wetJunction);
-    n.toneDelayGain.connect(wetJunction);
+    n.toneComp.connect(n.wetJunction);
+    n.toneDelayGain.connect(n.wetJunction);
 
     // Direct wet path to wetGain output
-    wetJunction.connect(n.wetGain);
+    n.wetJunction.connect(n.wetGain);
 
     // Echo pathway
-    wetJunction.connect(n.echoDelay);
+    n.wetJunction.connect(n.echoDelay);
     n.echoDelay.connect(n.echoFeedback);
     n.echoFeedback.connect(n.echoDelay);
     n.echoDelay.connect(n.echoWet);
     n.echoWet.connect(n.wetGain);
 
     // Reverb pathways
-    wetJunction.connect(n.verbA);
-    wetJunction.connect(n.verbB);
-    wetJunction.connect(n.verbC);
+    n.wetJunction.connect(n.verbA);
+    n.wetJunction.connect(n.verbB);
+    n.wetJunction.connect(n.verbC);
 
     n.verbA.connect(n.verbGainA);
     n.verbB.connect(n.verbGainB);
@@ -971,11 +979,15 @@ export class AudioEngine {
     // 3. 10 Vocal & Singing Filters
     const type = voice.filterType || "neutral";
     
-    // Reset to Flat bypass first
+    // Reset to Flat bypass first (including Q so resonant filters never bleed across presets)
     voiceNodes.toneFilter1.type = "peaking";
+    voiceNodes.toneFilter1.frequency.setTargetAtTime(1000, time, 0.01);
+    voiceNodes.toneFilter1.Q.setTargetAtTime(1.0, time, 0.01);
     voiceNodes.toneFilter1.gain.setTargetAtTime(0, time, 0.01);
 
     voiceNodes.toneFilter2.type = "peaking";
+    voiceNodes.toneFilter2.frequency.setTargetAtTime(1000, time, 0.01);
+    voiceNodes.toneFilter2.Q.setTargetAtTime(1.0, time, 0.01);
     voiceNodes.toneFilter2.gain.setTargetAtTime(0, time, 0.01);
 
     voiceNodes.toneDrive.gain.setTargetAtTime(1.0, time, 0.01);
@@ -1378,8 +1390,9 @@ export class AudioEngine {
         trackGain.gain.setValueAtTime(0.0001, absStart);
         trackGain.gain.linearRampToValueAtTime(clipVol, absStart + 0.005);
       }
-      if (fadeOut > 0 && absEnd - fadeOut > absStart + 0.005) {
-        trackGain.gain.setValueAtTime(clipVol, absEnd - fadeOut);
+      const safeFadeOut = fadeOut > 0 ? fadeOut : Math.min(0.004, clipDurationOnTimeline * 0.1);
+      if (safeFadeOut > 0 && absEnd - safeFadeOut > absStart + 0.005) {
+        trackGain.gain.setValueAtTime(clipVol, absEnd - safeFadeOut);
         trackGain.gain.linearRampToValueAtTime(0.0001, absEnd);
       }
 
@@ -1548,21 +1561,32 @@ export class AudioEngine {
     // Web Audio Offline Audio Context handles hardware-independent audio baking/compositing wonderfully!
     // @ts-ignore
     const OfflineCtxClass = window.OfflineAudioContext || window.webkitOfflineAudioContext;
-    const offlineCtx = new OfflineCtxClass(2, sampleRate * totalDuration, sampleRate);
+    const offlineCtx = new OfflineCtxClass(2, Math.max(1, Math.ceil(sampleRate * totalDuration)), sampleRate);
 
-    // Offline equivalent of master output node + mastering limiter
+    // Offline equivalent of master output node + 28 Hz DC/rumble filter + limiter + soft clipper (matches live bus)
     const offlineMasterGain = offlineCtx.createGain();
-    offlineMasterGain.gain.setValueAtTime(this.masterVolumeValue, 0);
+    offlineMasterGain.gain.setValueAtTime(this.masterVolumeValue * 0.88, 0);
+
+    const offlineRumbleFilter = offlineCtx.createBiquadFilter();
+    offlineRumbleFilter.type = "highpass";
+    offlineRumbleFilter.frequency.setValueAtTime(28, 0);
+    offlineRumbleFilter.Q.setValueAtTime(0.707, 0);
 
     const offlineLimiter = offlineCtx.createDynamicsCompressor();
-    offlineLimiter.threshold.setValueAtTime(-1.5, 0);
-    offlineLimiter.knee.setValueAtTime(6, 0);
-    offlineLimiter.ratio.setValueAtTime(12, 0);
+    offlineLimiter.threshold.setValueAtTime(-2.5, 0);
+    offlineLimiter.knee.setValueAtTime(16, 0);
+    offlineLimiter.ratio.setValueAtTime(10, 0);
     offlineLimiter.attack.setValueAtTime(0.003, 0);
-    offlineLimiter.release.setValueAtTime(0.15, 0);
+    offlineLimiter.release.setValueAtTime(0.16, 0);
 
-    offlineMasterGain.connect(offlineLimiter);
-    offlineLimiter.connect(offlineCtx.destination);
+    const offlineSoftClipper = offlineCtx.createWaveShaper();
+    offlineSoftClipper.curve = this.createSoftClipCurve();
+    offlineSoftClipper.oversample = "2x";
+
+    offlineMasterGain.connect(offlineRumbleFilter);
+    offlineRumbleFilter.connect(offlineLimiter);
+    offlineLimiter.connect(offlineSoftClipper);
+    offlineSoftClipper.connect(offlineCtx.destination);
 
     const hasSolo = clips.some((c) => c.solo);
 
@@ -1584,14 +1608,16 @@ export class AudioEngine {
       const fadeOut = Math.min(clip.fadeOut || 0, clipOutDur * 0.45);
 
       const trackGain = offlineCtx.createGain();
-      if (fadeIn > 0) {
+      const safeFadeIn = fadeIn > 0 ? fadeIn : Math.min(0.004, clipOutDur * 0.1);
+      const safeFadeOut = fadeOut > 0 ? fadeOut : Math.min(0.004, clipOutDur * 0.1);
+      if (safeFadeIn > 0) {
         trackGain.gain.setValueAtTime(0.0001, clip.startOffset);
-        trackGain.gain.linearRampToValueAtTime(clipVol, clip.startOffset + fadeIn);
+        trackGain.gain.linearRampToValueAtTime(clipVol, clip.startOffset + safeFadeIn);
       } else {
         trackGain.gain.setValueAtTime(clipVol, 0);
       }
-      if (fadeOut > 0 && clipOutDur - fadeOut > fadeIn) {
-        trackGain.gain.setValueAtTime(clipVol, clip.startOffset + clipOutDur - fadeOut);
+      if (safeFadeOut > 0 && clipOutDur - safeFadeOut > safeFadeIn) {
+        trackGain.gain.setValueAtTime(clipVol, clip.startOffset + clipOutDur - safeFadeOut);
         trackGain.gain.linearRampToValueAtTime(0.0001, clip.startOffset + clipOutDur);
       }
 
