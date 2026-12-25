@@ -175,7 +175,10 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
   const progressIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const waveformCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
-  // Re-render mastered buffer whenever preset / normalize / gain / bakedBuffer changes
+  const isPlayingRef = useRef(isPlaying);
+  isPlayingRef.current = isPlaying;
+
+  // Debounced offline mastering render (avoids flooding OfflineAudioContext while dragging Master Drive)
   useEffect(() => {
     let cancelled = false;
     if (!bakedBuffer) {
@@ -184,32 +187,44 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
     }
 
     setIsApplyingMaster(true);
-    engine
-      .applyMasteringOffline(bakedBuffer, {
-        preset: masteringPreset,
-        normalize: normalizeAudio,
-        outputGain,
-      })
-      .then((rendered) => {
-        if (!cancelled) {
-          setMasteredBuffer(rendered);
-          setIsApplyingMaster(false);
-        }
-      })
-      .catch(() => {
-        if (!cancelled) {
-          setMasteredBuffer(bakedBuffer);
-          setIsApplyingMaster(false);
-        }
-      });
+    const debounce = setTimeout(() => {
+      engine
+        .applyMasteringOffline(bakedBuffer, {
+          preset: masteringPreset,
+          normalize: normalizeAudio,
+          outputGain,
+        })
+        .then((rendered) => {
+          if (!cancelled) {
+            setMasteredBuffer(rendered);
+            setIsApplyingMaster(false);
+          }
+        })
+        .catch(() => {
+          if (!cancelled) {
+            setMasteredBuffer(bakedBuffer);
+            setIsApplyingMaster(false);
+          }
+        });
+    }, 120);
 
     return () => {
       cancelled = true;
+      clearTimeout(debounce);
     };
   }, [bakedBuffer, masteringPreset, normalizeAudio, outputGain, engine]);
 
   const activeBuffer = masteredBuffer || bakedBuffer;
   const totalDuration = activeBuffer ? activeBuffer.duration : 8.0;
+
+  // Seamlessly hot-swap active player source when user switches Mastering Preset/Drive while playing
+  useEffect(() => {
+    if (!isPlayingRef.current || !activeBuffer) return;
+    const ctx = engine.getContext();
+    const currentOffset = Math.max(0, Math.min(activeBuffer.duration - 0.05, ctx.currentTime - playStartTimeRef.current));
+    startPlayback(currentOffset);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [masteredBuffer]);
 
   const bufferStats: AudioBufferStats | null = useMemo(() => {
     if (!activeBuffer) return null;
@@ -338,7 +353,7 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
   const pausePlayback = () => {
     if (isPlaying && playbackSourceRef.current) {
       const ctx = engine.getContext();
-      pausedTimeOffsetRef.current = ctx.currentTime - playStartTimeRef.current;
+      pausedTimeOffsetRef.current = Math.max(0, Math.min(totalDuration, ctx.currentTime - playStartTimeRef.current));
       fadeAndStopPlaybackNodes();
       if (progressIntervalRef.current) {
         clearInterval(progressIntervalRef.current);
@@ -391,6 +406,14 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
           instruments: clipNames,
         }),
       });
+
+      const contentType = res.headers.get("content-type") || "";
+      if (!contentType.includes("application/json")) {
+        setGenerationError(
+          "AI lyrics endpoint is unavailable on this static host. Click 'Smart Template' to draft structured lyrics offline!"
+        );
+        return;
+      }
 
       const data = await res.json();
       if (!res.ok) {
@@ -480,6 +503,7 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
       setTimeout(() => URL.revokeObjectURL(downloadUrl), 5000);
     } catch (error) {
       console.error("Audio block tagging download failed", error);
+      setGenerationError("Could not export WAV file. Try removing custom cover art or shortening the mix.");
     }
   };
 

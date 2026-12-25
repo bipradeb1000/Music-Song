@@ -25,9 +25,20 @@ import {
   AlertCircle,
   Repeat,
   ArrowLeftRight,
+  Library,
+  BookmarkPlus,
+  Plus,
+  Save,
+  RefreshCw,
 } from "lucide-react";
 import { AudioClip, EqualizerSettings, DynamicAudioSettings, VoiceSettings, EQ_PRESETS } from "../types";
 import { AudioEngine } from "../utils/audioEngine";
+import {
+  LibraryTrackMeta,
+  getLibraryTrack,
+  readFileArrayBufferWithProgress,
+  formatBytes,
+} from "../utils/libraryStore";
 import { WaveformVisualizer } from "./WaveformVisualizer";
 import { CustomInstrumentsBoard } from "./CustomInstrumentsBoard";
 
@@ -48,6 +59,24 @@ interface EditorViewProps {
   canRedo: boolean;
   takeInteractionSnapshot: () => void;
   commitInteractionSnapshot: () => void;
+  modalsOpen?: boolean;
+  libraryTracks?: LibraryTrackMeta[];
+  libraryProgress?: { percent: number; label: string } | null;
+  timelineUploadProgress?: { percent: number; label: string } | null;
+  onTimelineUploadProgress?: (progress: { percent: number; label: string } | null) => void;
+  libPlayingTrackId?: string | null;
+  libQueueMode?: "single" | "all_loop" | "selected_loop" | null;
+  onPlayLibraryTrack?: (trackId: string) => void;
+  onPlayAllLibraryLoop?: () => void;
+  onStopLibraryPlayback?: () => void;
+  onUploadLibraryTracksToTimeline?: (trackIds: string[]) => Promise<number>;
+  isAccountSynced?: boolean;
+  onOpenSyncModal?: () => void;
+  onOpenLibrary?: () => void;
+  onSaveClipToLibrary?: (clip: AudioClip) => Promise<void>;
+  onDeleteLibraryTracks?: (trackIds: string[]) => Promise<void>;
+  onSaveFilesToLibrary?: (files: File[]) => Promise<number>;
+  onAddLibraryClipToTimeline?: (clip: AudioClip) => void;
 }
 
 const TRACK_COLORS: Record<string, { bg: string; border: string; bar: string; badge: string }> = {
@@ -125,6 +154,24 @@ export const EditorView: React.FC<EditorViewProps> = ({
   canRedo,
   takeInteractionSnapshot,
   commitInteractionSnapshot,
+  modalsOpen = false,
+  libraryTracks = [],
+  libraryProgress = null,
+  timelineUploadProgress = null,
+  onTimelineUploadProgress,
+  libPlayingTrackId = null,
+  libQueueMode = null,
+  onPlayLibraryTrack,
+  onPlayAllLibraryLoop,
+  onStopLibraryPlayback,
+  onUploadLibraryTracksToTimeline,
+  isAccountSynced = false,
+  onOpenSyncModal,
+  onOpenLibrary,
+  onSaveClipToLibrary,
+  onDeleteLibraryTracks,
+  onSaveFilesToLibrary,
+  onAddLibraryClipToTimeline,
 }) => {
   const [selectedClipId, setSelectedClipId] = useState<string | null>(() => clips[0]?.id || null);
   const [playhead, setPlayhead] = useState(0);
@@ -157,6 +204,139 @@ export const EditorView: React.FC<EditorViewProps> = ({
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const instrumentInputRef = useRef<HTMLInputElement | null>(null);
+  const libraryUploadInputRef = useRef<HTMLInputElement | null>(null);
+  const [sidebarLibPreviewId, setSidebarLibPreviewId] = useState<string | null>(null);
+  const sidebarLibSrcRef = useRef<AudioBufferSourceNode | null>(null);
+  const sidebarLibGainRef = useRef<GainNode | null>(null);
+
+  const stopSidebarLibPreview = () => {
+    const src = sidebarLibSrcRef.current;
+    const gain = sidebarLibGainRef.current;
+    sidebarLibSrcRef.current = null;
+    sidebarLibGainRef.current = null;
+    setSidebarLibPreviewId(null);
+    if (!src) return;
+    try {
+      const ctx = engine.getContext();
+      const now = ctx.currentTime;
+      if (gain) {
+        gain.gain.cancelScheduledValues(now);
+        gain.gain.setValueAtTime(Math.max(0.0001, gain.gain.value), now);
+        gain.gain.linearRampToValueAtTime(0.0001, now + 0.012);
+        src.stop(now + 0.016);
+      } else {
+        src.stop();
+      }
+      setTimeout(() => {
+        try { src.disconnect(); } catch {}
+        try { gain?.disconnect(); } catch {}
+      }, 30);
+    } catch {}
+  };
+
+  const [togglingSaveClipIds, setTogglingSaveClipIds] = useState<Record<string, boolean>>({});
+  const findSavedLibraryTrackId = useCallback(
+    (clip: AudioClip): string | null => {
+      const targetName = (clip.name || "").trim().toLowerCase();
+      const match = libraryTracks.find(
+        (t) =>
+          t.name.trim().toLowerCase() === targetName &&
+          Math.abs(t.duration - clip.durationInCut) <= 0.25
+      );
+      return match ? match.id : null;
+    },
+    [libraryTracks]
+  );
+
+  const isClipSavedInLibrary = useCallback(
+    (clip: AudioClip) => Boolean(findSavedLibraryTrackId(clip)),
+    [findSavedLibraryTrackId]
+  );
+
+  const handleToggleClipSavedInLibrary = async (clip: AudioClip) => {
+    if (!onSaveClipToLibrary || togglingSaveClipIds[clip.id]) return;
+    setTogglingSaveClipIds((prev) => ({ ...prev, [clip.id]: true }));
+    try {
+      const savedId = findSavedLibraryTrackId(clip);
+      if (savedId && onDeleteLibraryTracks) {
+        await onDeleteLibraryTracks([savedId]);
+        showNotice(`Removed "${clip.name}" from Library.`);
+      } else {
+        await onSaveClipToLibrary(clip);
+        showNotice(`Saved "${clip.name}" permanently to Library!`);
+      }
+    } catch {
+      showNotice("Could not update Library for this layer.", "error");
+    } finally {
+      setTogglingSaveClipIds((prev) => {
+        const next = { ...prev };
+        delete next[clip.id];
+        return next;
+      });
+    }
+  };
+
+  const handleSidebarLibPreview = (track: LibraryTrackMeta) => {
+    if (onPlayLibraryTrack) {
+      onPlayLibraryTrack(track.id);
+    }
+  };
+
+  const handleSidebarLibUploadToTimeline = async (track: LibraryTrackMeta) => {
+    try {
+      if (onUploadLibraryTracksToTimeline) {
+        const count = await onUploadLibraryTracksToTimeline([track.id]);
+        if (count > 0) {
+          showNotice(`Added "${track.name}" to TIMELINE TRACK LAYERS!`);
+        }
+        return;
+      }
+      const record = await getLibraryTrack(track.id);
+      if (!record) return;
+      const ctx = engine.getContext();
+      const decoded = await ctx.decodeAudioData(await record.blob.arrayBuffer());
+      const newClip: AudioClip = {
+        id: `lib-clip-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        name: record.name,
+        trackId: record.trackId || "user",
+        buffer: decoded,
+        duration: decoded.duration,
+        startOffset: 0,
+        startInCut: 0,
+        durationInCut: decoded.duration,
+        speed: 1.0,
+        volume: 1.0,
+        pan: 0,
+        waveformPeaks: engine.computeWaveformPeaks(decoded),
+        equalizer: { isEnabled: true, hz60: 0, hz230: 0, hz910: 0, hz3600: 0, hz14000: 0, isBassBoost: false, isSurroundSound: false },
+        dynamicAudio: { lowFreq: 1.0, medFreq: 1.0, highFreq: 1.0 },
+      };
+      stopSidebarLibPreview();
+      if (onAddLibraryClipToTimeline) {
+        onAddLibraryClipToTimeline(newClip);
+      } else {
+        const next = [...clipsRef.current, newClip];
+        setClips(next);
+        resyncLiveTimeline(next);
+      }
+      setSelectedClipId(newClip.id);
+      showNotice(`Added "${record.name}" to TIMELINE TRACK LAYERS!`);
+    } catch {
+      showNotice("Could not load Library track onto timeline.", "error");
+    }
+  };
+
+  const handleSidebarDeviceUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files: File[] = e.target.files ? Array.from(e.target.files) : [];
+    e.target.value = "";
+    if (files.length === 0 || !onSaveFilesToLibrary) return;
+    try {
+      const count = await onSaveFilesToLibrary(files);
+      showNotice(`Saved ${count} track${count === 1 ? "" : "s"} permanently to Library!`);
+    } catch {
+      showNotice("Could not save audio file. Try MP3, WAV, M4A, AAC, OGG, or FLAC.", "error");
+    }
+  };
 
   // Refs for instant live resync during playback
   const isPlayingRef = useRef(isPlaying);
@@ -171,6 +351,8 @@ export const EditorView: React.FC<EditorViewProps> = ({
   voiceSettingsRef.current = voiceSettings;
   const resyncDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingHistoryResyncRef = useRef(false);
+  const clipsRef = useRef(clips);
+  clipsRef.current = clips;
 
   // Direct DOM refs so live playhead needle & timers animate at 60fps with ZERO React re-renders during playback
   const playheadScrubDesktopRef = useRef<HTMLInputElement | null>(null);
@@ -230,6 +412,7 @@ export const EditorView: React.FC<EditorViewProps> = ({
 
   useEffect(() => {
     return () => {
+      stopSidebarLibPreview();
       if (micTimerRef.current) clearInterval(micTimerRef.current);
       if (resyncDebounceRef.current) clearTimeout(resyncDebounceRef.current);
       mediaStreamRef.current?.getTracks().forEach((t) => t.stop());
@@ -448,10 +631,10 @@ export const EditorView: React.FC<EditorViewProps> = ({
     showNotice(selectedClipDetails.reversed ? "Restored forward audio." : "Reversed selected clip audio!");
   };
 
-  // Global keyboard shortcuts
+  // Global keyboard shortcuts (disabled while Virtual Studio or app modals are open)
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (isCustomInstrumentsOpen) return;
+      if (isCustomInstrumentsOpen || modalsOpen) return;
       const target = e.target as HTMLElement | null;
       const isInput = target?.tagName === "INPUT" || target?.tagName === "TEXTAREA" || target?.tagName === "SELECT";
       if (isInput) return;
@@ -478,7 +661,7 @@ export const EditorView: React.FC<EditorViewProps> = ({
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [isCustomInstrumentsOpen, handleTogglePlay, handleUndo, handleRedo, handleSplit, handleDeleteSelected, selectedClipId]);
+  }, [isCustomInstrumentsOpen, modalsOpen, handleTogglePlay, handleUndo, handleRedo, handleSplit, handleDeleteSelected, selectedClipId]);
 
   const activeEq = selectedClipDetails?.equalizer || equalizer;
   const activeDyn = selectedClipDetails?.dynamicAudio || dynamicAudio;
@@ -486,28 +669,25 @@ export const EditorView: React.FC<EditorViewProps> = ({
 
   const updateActiveVoice = (newVoice: VoiceSettings) => {
     if (selectedClipId) {
-      setClips((prev) =>
-        prev.map((c) => {
-          if (c.id === selectedClipId) {
-            const updated = { ...c, voiceSettings: newVoice };
-            if (isPlaying) {
-              engine.updateActiveClipParams(
-                c.id,
-                c.equalizer || equalizer,
-                c.dynamicAudio || dynamicAudio,
-                newVoice,
-                { volume: c.volume, pan: c.pan, isAudible: isClipAudible(c, prev) }
-              );
-            }
-            return updated;
-          }
-          return c;
-        })
-      );
+      const prev = clipsRef.current;
+      const next = prev.map((c) => (c.id === selectedClipId ? { ...c, voiceSettings: newVoice } : c));
+      setClips(next);
+      if (isPlayingRef.current) {
+        const updated = next.find((c) => c.id === selectedClipId);
+        if (updated) {
+          engine.updateActiveClipParams(
+            updated.id,
+            updated.equalizer || equalizer,
+            updated.dynamicAudio || dynamicAudio,
+            newVoice,
+            { volume: updated.volume, pan: updated.pan, isAudible: isClipAudible(updated, next) }
+          );
+        }
+      }
     } else {
       setVoiceSettings(newVoice);
-      if (isPlaying) {
-        clips.forEach((c) => {
+      if (isPlayingRef.current) {
+        clipsRef.current.forEach((c) => {
           if (!c.voiceSettings) {
             engine.updateActiveClipParams(c.id, c.equalizer || equalizer, c.dynamicAudio || dynamicAudio, newVoice);
           }
@@ -518,28 +698,25 @@ export const EditorView: React.FC<EditorViewProps> = ({
 
   const updateActiveEq = (newEq: EqualizerSettings) => {
     if (selectedClipId) {
-      setClips((prev) =>
-        prev.map((c) => {
-          if (c.id === selectedClipId) {
-            const updated = { ...c, equalizer: newEq };
-            if (isPlaying) {
-              engine.updateActiveClipParams(
-                c.id,
-                newEq,
-                c.dynamicAudio || dynamicAudio,
-                c.voiceSettings || voiceSettings,
-                { volume: c.volume, pan: c.pan, isAudible: isClipAudible(c, prev) }
-              );
-            }
-            return updated;
-          }
-          return c;
-        })
-      );
+      const prev = clipsRef.current;
+      const next = prev.map((c) => (c.id === selectedClipId ? { ...c, equalizer: newEq } : c));
+      setClips(next);
+      if (isPlayingRef.current) {
+        const updated = next.find((c) => c.id === selectedClipId);
+        if (updated) {
+          engine.updateActiveClipParams(
+            updated.id,
+            newEq,
+            updated.dynamicAudio || dynamicAudio,
+            updated.voiceSettings || voiceSettings,
+            { volume: updated.volume, pan: updated.pan, isAudible: isClipAudible(updated, next) }
+          );
+        }
+      }
     } else {
       setEqualizer(newEq);
-      if (isPlaying) {
-        clips.forEach((c) => {
+      if (isPlayingRef.current) {
+        clipsRef.current.forEach((c) => {
           if (!c.equalizer) {
             engine.updateActiveClipParams(c.id, newEq, c.dynamicAudio || dynamicAudio, c.voiceSettings || voiceSettings);
           }
@@ -550,28 +727,25 @@ export const EditorView: React.FC<EditorViewProps> = ({
 
   const updateActiveDyn = (newDyn: DynamicAudioSettings) => {
     if (selectedClipId) {
-      setClips((prev) =>
-        prev.map((c) => {
-          if (c.id === selectedClipId) {
-            const updated = { ...c, dynamicAudio: newDyn };
-            if (isPlaying) {
-              engine.updateActiveClipParams(
-                c.id,
-                c.equalizer || equalizer,
-                newDyn,
-                c.voiceSettings || voiceSettings,
-                { volume: c.volume, pan: c.pan, isAudible: isClipAudible(c, prev) }
-              );
-            }
-            return updated;
-          }
-          return c;
-        })
-      );
+      const prev = clipsRef.current;
+      const next = prev.map((c) => (c.id === selectedClipId ? { ...c, dynamicAudio: newDyn } : c));
+      setClips(next);
+      if (isPlayingRef.current) {
+        const updated = next.find((c) => c.id === selectedClipId);
+        if (updated) {
+          engine.updateActiveClipParams(
+            updated.id,
+            updated.equalizer || equalizer,
+            newDyn,
+            updated.voiceSettings || voiceSettings,
+            { volume: updated.volume, pan: updated.pan, isAudible: isClipAudible(updated, next) }
+          );
+        }
+      }
     } else {
       setDynamicAudio(newDyn);
-      if (isPlaying) {
-        clips.forEach((c) => {
+      if (isPlayingRef.current) {
+        clipsRef.current.forEach((c) => {
           if (!c.dynamicAudio) {
             engine.updateActiveClipParams(c.id, c.equalizer || equalizer, newDyn, c.voiceSettings || voiceSettings);
           }
@@ -612,11 +786,16 @@ export const EditorView: React.FC<EditorViewProps> = ({
   const loadDefaultPresetLoops = async () => {
     setIsSynthesizing(true);
     try {
+      onTimelineUploadProgress?.({ percent: 10, label: "Generating" });
       engine.getContext();
       const sitarDrone = engine.generateProceduralBuffer("Raga Drone", 8.0);
+      onTimelineUploadProgress?.({ percent: 35, label: "Generating" });
       const tablaPerc = engine.generateProceduralBuffer("Tabla Beat", 8.0);
+      onTimelineUploadProgress?.({ percent: 60, label: "Generating" });
       const dholPerc = engine.generateProceduralBuffer("Punjabi Dhol", 8.0);
+      onTimelineUploadProgress?.({ percent: 82, label: "Generating" });
       const sufiFlute = engine.generateProceduralBuffer("Sufi Flute", 8.0);
+      onTimelineUploadProgress?.({ percent: 95, label: "Preparing" });
 
       const defaultClips: AudioClip[] = [
         {
@@ -692,9 +871,11 @@ export const EditorView: React.FC<EditorViewProps> = ({
       setSelectedClipId(defaultClips[0].id);
       setPlayhead(0);
       resyncLiveTimeline(defaultClips, 0);
+      onTimelineUploadProgress?.({ percent: 100, label: "Done" });
       showNotice("Loaded 4-layer Demo Fusion Mix. Press Play (Space) to listen!");
     } catch (e) {
       console.error(e);
+      onTimelineUploadProgress?.(null);
       showNotice("Could not initialize audio demo.", "error");
     } finally {
       setIsSynthesizing(false);
@@ -766,18 +947,22 @@ export const EditorView: React.FC<EditorViewProps> = ({
         mediaStreamRef.current = null;
         try {
           setIsSynthesizing(true);
+          onTimelineUploadProgress?.({ percent: 12, label: "Preparing" });
           const blob = new Blob(micChunksRef.current, { type: recorder.mimeType || "audio/webm" });
+          onTimelineUploadProgress?.({ percent: 45, label: "Reading" });
           const arrayBuf = await blob.arrayBuffer();
+          onTimelineUploadProgress?.({ percent: 72, label: "Decoding" });
           const audioCtx = engine.getContext();
           const decoded = await audioCtx.decodeAudioData(arrayBuf);
+          onTimelineUploadProgress?.({ percent: 94, label: "Adding" });
           const newId = `mic-vocal-${Date.now()}`;
           const micClip: AudioClip = {
             id: newId,
-            name: `Vocal Take ${clips.filter((c) => c.trackId === "mic").length + 1}`,
+            name: `Vocal Take ${clipsRef.current.filter((c) => c.trackId === "mic").length + 1}`,
             trackId: "mic",
             buffer: decoded,
             duration: decoded.duration,
-            startOffset: playhead,
+            startOffset: engine.getIsPlaying() ? engine.getCurrentPlayhead() : playhead,
             startInCut: 0,
             durationInCut: decoded.duration,
             speed: 1.0,
@@ -794,9 +979,11 @@ export const EditorView: React.FC<EditorViewProps> = ({
             return next;
           });
           setSelectedClipId(newId);
+          onTimelineUploadProgress?.({ percent: 100, label: "Done" });
           showNotice(`Recorded ${decoded.duration.toFixed(1)}s vocal take onto timeline!`);
         } catch (err) {
           console.error("Failed to decode mic audio", err);
+          onTimelineUploadProgress?.(null);
           showNotice("Could not process microphone recording.", "error");
         } finally {
           setIsSynthesizing(false);
@@ -823,7 +1010,7 @@ export const EditorView: React.FC<EditorViewProps> = ({
       trackId,
       buffer: decodedBuffer,
       duration: decodedBuffer.duration,
-      startOffset: clips.length === 0 ? 0 : playhead,
+      startOffset: clipsRef.current.length === 0 ? 0 : engine.getIsPlaying() ? engine.getCurrentPlayhead() : playhead,
       startInCut: 0.0,
       durationInCut: decodedBuffer.duration,
       speed: 1.0,
@@ -841,10 +1028,35 @@ export const EditorView: React.FC<EditorViewProps> = ({
     event.target.value = "";
     setIsSynthesizing(true);
     try {
-      const clip = await decodeAndCreateClip(file, "instrument");
+      onTimelineUploadProgress?.({ percent: 4, label: "Importing" });
+      const arrayBuffer = await readFileArrayBufferWithProgress(file, (ratio) => {
+        onTimelineUploadProgress?.({ percent: 5 + ratio * 65, label: "Importing" });
+      });
+      onTimelineUploadProgress?.({ percent: 78, label: "Decoding" });
+      const audioCtx = engine.getContext();
+      const decodedBuffer = await audioCtx.decodeAudioData(arrayBuffer);
+      onTimelineUploadProgress?.({ percent: 94, label: "Adding" });
+      const clip: AudioClip = {
+        id: `instrument-upload-${Date.now()}`,
+        name: file.name.replace(/\.[^/.]+$/, "").substring(0, 26) || "Imported Audio",
+        trackId: "instrument",
+        buffer: decodedBuffer,
+        duration: decodedBuffer.duration,
+        startOffset: clipsRef.current.length === 0 ? 0 : engine.getIsPlaying() ? engine.getCurrentPlayhead() : playhead,
+        startInCut: 0.0,
+        durationInCut: decodedBuffer.duration,
+        speed: 1.0,
+        volume: 1.0,
+        pan: 0,
+        waveformPeaks: engine.computeWaveformPeaks(decodedBuffer),
+        equalizer: { isEnabled: true, hz60: 0, hz230: 0, hz910: 0, hz3600: 0, hz14000: 0, isBassBoost: false, isSurroundSound: false },
+        dynamicAudio: { lowFreq: 1.0, medFreq: 1.0, highFreq: 1.0 },
+      };
       setSavedCustomInstruments((prev) => [...prev, clip]);
+      onTimelineUploadProgress?.({ percent: 100, label: "Done" });
       showNotice(`Saved "${clip.name}" to your Instrument Library.`);
     } catch {
+      onTimelineUploadProgress?.(null);
       showNotice("Unsupported audio format. Try MP3, WAV, AAC, OGG, or M4A.", "error");
     } finally {
       setIsSynthesizing(false);
@@ -857,13 +1069,38 @@ export const EditorView: React.FC<EditorViewProps> = ({
     event.target.value = "";
     setIsSynthesizing(true);
     try {
-      const clip = await decodeAndCreateClip(file, "user");
-      const nextClips = [...clips, clip];
+      onTimelineUploadProgress?.({ percent: 4, label: "Uploading" });
+      const arrayBuffer = await readFileArrayBufferWithProgress(file, (ratio) => {
+        onTimelineUploadProgress?.({ percent: 5 + ratio * 65, label: "Uploading" });
+      });
+      onTimelineUploadProgress?.({ percent: 78, label: "Decoding" });
+      const audioCtx = engine.getContext();
+      const decodedBuffer = await audioCtx.decodeAudioData(arrayBuffer);
+      onTimelineUploadProgress?.({ percent: 94, label: "Adding" });
+      const clip: AudioClip = {
+        id: `user-upload-${Date.now()}`,
+        name: file.name.replace(/\.[^/.]+$/, "").substring(0, 26) || "Imported Audio",
+        trackId: "user",
+        buffer: decodedBuffer,
+        duration: decodedBuffer.duration,
+        startOffset: clipsRef.current.length === 0 ? 0 : engine.getIsPlaying() ? engine.getCurrentPlayhead() : playhead,
+        startInCut: 0.0,
+        durationInCut: decodedBuffer.duration,
+        speed: 1.0,
+        volume: 1.0,
+        pan: 0,
+        waveformPeaks: engine.computeWaveformPeaks(decodedBuffer),
+        equalizer: { isEnabled: true, hz60: 0, hz230: 0, hz910: 0, hz3600: 0, hz14000: 0, isBassBoost: false, isSurroundSound: false },
+        dynamicAudio: { lowFreq: 1.0, medFreq: 1.0, highFreq: 1.0 },
+      };
+      const nextClips = [...clipsRef.current, clip];
       setClips(nextClips);
       setSelectedClipId(clip.id);
       resyncLiveTimeline(nextClips);
+      onTimelineUploadProgress?.({ percent: 100, label: "Done" });
       showNotice(`Imported "${clip.name}" onto timeline.`);
     } catch {
+      onTimelineUploadProgress?.(null);
       showNotice("Unsupported audio format. Try MP3, WAV, AAC, OGG, or M4A.", "error");
     } finally {
       setIsSynthesizing(false);
@@ -876,62 +1113,60 @@ export const EditorView: React.FC<EditorViewProps> = ({
     mode: "inplace" | "resync" | "none" = "none"
   ) => {
     if (!selectedClipId) return;
-    setClips((prev) => {
-      const next = prev.map((c) => (c.id === selectedClipId ? { ...c, ...patch } : c));
-      const updated = next.find((c) => c.id === selectedClipId);
-      if (updated && isPlayingRef.current) {
-        if (mode === "inplace") {
-          engine.updateActiveClipParams(
-            updated.id,
-            updated.equalizer || equalizer,
-            updated.dynamicAudio || dynamicAudio,
-            updated.voiceSettings || voiceSettings,
-            {
-              volume: updated.volume,
-              pan: updated.pan,
-              isAudible: isClipAudible(updated, next),
-              speed: updated.speed,
-              pitchCents: updated.pitchCents,
-            }
-          );
-        } else if (mode === "resync") {
-          scheduleLiveResync(next);
-        }
+    const prev = clipsRef.current;
+    const next = prev.map((c) => (c.id === selectedClipId ? { ...c, ...patch } : c));
+    clipsRef.current = next;
+    setClips(next);
+    const updated = next.find((c) => c.id === selectedClipId);
+    if (updated && isPlayingRef.current) {
+      if (mode === "inplace") {
+        engine.updateActiveClipParams(
+          updated.id,
+          updated.equalizer || equalizer,
+          updated.dynamicAudio || dynamicAudio,
+          updated.voiceSettings || voiceSettings,
+          {
+            volume: updated.volume,
+            pan: updated.pan,
+            isAudible: isClipAudible(updated, next),
+            speed: updated.speed,
+            pitchCents: updated.pitchCents,
+          }
+        );
+      } else if (mode === "resync") {
+        scheduleLiveResync(next);
       }
-      return next;
-    });
+    }
   };
 
   const toggleClipMute = (clipId: string) => {
-    setClips((prev) => {
-      const next = prev.map((c) => (c.id === clipId ? { ...c, muted: !c.muted } : c));
-      if (isPlayingRef.current) {
-        next.forEach((c) => {
-          engine.updateActiveClipParams(c.id, c.equalizer || equalizer, c.dynamicAudio || dynamicAudio, c.voiceSettings || voiceSettings, {
-            volume: c.volume,
-            pan: c.pan,
-            isAudible: isClipAudible(c, next),
-          });
+    const next = clipsRef.current.map((c) => (c.id === clipId ? { ...c, muted: !c.muted } : c));
+    clipsRef.current = next;
+    setClips(next);
+    if (isPlayingRef.current) {
+      next.forEach((c) => {
+        engine.updateActiveClipParams(c.id, c.equalizer || equalizer, c.dynamicAudio || dynamicAudio, c.voiceSettings || voiceSettings, {
+          volume: c.volume,
+          pan: c.pan,
+          isAudible: isClipAudible(c, next),
         });
-      }
-      return next;
-    });
+      });
+    }
   };
 
   const toggleClipSolo = (clipId: string) => {
-    setClips((prev) => {
-      const next = prev.map((c) => (c.id === clipId ? { ...c, solo: !c.solo } : c));
-      if (isPlayingRef.current) {
-        next.forEach((c) => {
-          engine.updateActiveClipParams(c.id, c.equalizer || equalizer, c.dynamicAudio || dynamicAudio, c.voiceSettings || voiceSettings, {
-            volume: c.volume,
-            pan: c.pan,
-            isAudible: isClipAudible(c, next),
-          });
+    const next = clipsRef.current.map((c) => (c.id === clipId ? { ...c, solo: !c.solo } : c));
+    clipsRef.current = next;
+    setClips(next);
+    if (isPlayingRef.current) {
+      next.forEach((c) => {
+        engine.updateActiveClipParams(c.id, c.equalizer || equalizer, c.dynamicAudio || dynamicAudio, c.voiceSettings || voiceSettings, {
+          volume: c.volume,
+          pan: c.pan,
+          isAudible: isClipAudible(c, next),
         });
-      }
-      return next;
-    });
+      });
+    }
   };
 
   // Drag clip horizontally along timeline with live instant resync & optional Snap Grid
@@ -1003,6 +1238,172 @@ export const EditorView: React.FC<EditorViewProps> = ({
           <span>{isMicRecording ? `Stop Recording (${micSeconds}s)` : "Record Microphone"}</span>
         </button>
       </div>
+
+      {/* Permanent Music Library */}
+      {onOpenLibrary && (
+        <div className="bg-slate-900 border border-slate-800 rounded-2xl p-3 flex flex-col gap-2">
+          <input
+            ref={libraryUploadInputRef}
+            id={isDesktop ? "desktop-library-quick-upload" : "mobile-library-quick-upload"}
+            type="file"
+            accept="audio/*"
+            multiple
+            onChange={handleSidebarDeviceUpload}
+            className="hidden"
+          />
+
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[10px] font-bold tracking-widest text-emerald-400 uppercase font-mono">
+              PERMANENT LIBRARY
+            </span>
+            <div className="flex items-center gap-1.5">
+              {onOpenSyncModal && (
+                <button
+                  id={isDesktop ? "desktop-library-sync-btn" : "mobile-library-sync-btn"}
+                  type="button"
+                  onClick={onOpenSyncModal}
+                  title={isAccountSynced ? "Synced — tap to manage or unsync" : "Sync library with another account"}
+                  aria-label="Sync library"
+                  className={`w-6 h-6 flex items-center justify-center rounded-full border cursor-pointer transition-colors ${
+                    isAccountSynced
+                      ? "bg-cyan-500/25 border-cyan-400 text-cyan-300"
+                      : "bg-slate-950 hover:bg-slate-800 border-slate-700 text-cyan-300"
+                  }`}
+                >
+                  <RefreshCw size={11} />
+                </button>
+              )}
+              {onPlayAllLibraryLoop && (
+                <button
+                  id={isDesktop ? "desktop-library-loop-all-btn" : "mobile-library-loop-all-btn"}
+                  type="button"
+                  disabled={libraryTracks.length === 0}
+                  onClick={() => {
+                    if (libQueueMode === "all_loop") {
+                      onStopLibraryPlayback?.();
+                    } else {
+                      onPlayAllLibraryLoop();
+                    }
+                  }}
+                  title={libQueueMode === "all_loop" ? "Stop Library loop" : "Play all Library songs in loop"}
+                  aria-label={libQueueMode === "all_loop" ? "Stop Library loop" : "Play all Library songs in loop"}
+                  className={`w-6 h-6 flex items-center justify-center rounded-full border cursor-pointer disabled:opacity-40 transition-colors ${
+                    libQueueMode === "all_loop"
+                      ? "bg-amber-500 border-amber-400 text-slate-950"
+                      : "bg-slate-950 hover:bg-slate-800 border-slate-700 text-amber-300"
+                  }`}
+                >
+                  {libQueueMode === "all_loop" ? <Square size={9} fill="currentColor" /> : <Play size={11} fill="currentColor" className="ml-0.5" />}
+                </button>
+              )}
+              {onSaveFilesToLibrary && (
+                <button
+                  type="button"
+                  disabled={Boolean(libraryProgress)}
+                  onClick={() => libraryUploadInputRef.current?.click()}
+                  title="Upload music from my device into Library"
+                  aria-label="Upload music from device to Library"
+                  className="w-6 h-6 flex items-center justify-center rounded-full bg-emerald-600/20 hover:bg-emerald-600/40 border border-emerald-500/50 text-emerald-300 hover:text-white cursor-pointer disabled:opacity-50 transition-colors"
+                >
+                  <Upload size={11} />
+                </button>
+              )}
+              <span
+                className="text-[9px] font-mono text-emerald-300 bg-emerald-950/60 px-2 py-0.5 rounded-full border border-emerald-800/60 flex items-center gap-1"
+                title={`${libraryTracks.length} saved in Library`}
+              >
+                <Save size={9} />
+                <span>{libraryTracks.length}</span>
+              </span>
+            </div>
+          </div>
+
+          {libraryTracks.length > 0 && (
+            <div className="flex flex-col gap-1.5 max-h-40 overflow-y-auto pr-0.5">
+              {libraryTracks.map((track) => {
+                const isPrev = libPlayingTrackId === track.id || sidebarLibPreviewId === track.id;
+                return (
+                  <div
+                    key={track.id}
+                    className="bg-slate-950/90 border border-slate-800 hover:border-slate-700 rounded-xl px-2.5 py-1.5 flex items-center justify-between gap-2"
+                  >
+                    <div className="min-w-0 flex-1 flex flex-col gap-0.5">
+                      <span className="text-[10px] font-bold text-slate-100 truncate">
+                        {track.name}
+                      </span>
+                      <div className="flex items-center gap-1 text-[8px] font-mono text-slate-400">
+                        <span
+                          className={`px-1 py-0.2 rounded uppercase font-bold border ${
+                            track.source === "timeline"
+                              ? "bg-blue-950/60 border-blue-800/60 text-blue-300"
+                              : "bg-emerald-950/60 border-emerald-800/60 text-emerald-300"
+                          }`}
+                        >
+                          {track.source === "timeline" ? "TL" : "DEV"}
+                        </span>
+                        <span className="uppercase">{track.fileExt || "wav"}</span>
+                        <span>{track.duration.toFixed(1)}s</span>
+                        <span>•</span>
+                        <span>{formatBytes(track.sizeBytes)}</span>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => handleSidebarLibUploadToTimeline(track)}
+                        title="Upload to Timeline Track"
+                        aria-label="Upload to Timeline Track"
+                        className="w-6 h-6 rounded-md bg-blue-600 hover:bg-blue-500 text-white flex items-center justify-center cursor-pointer transition-colors"
+                      >
+                        <Plus size={12} />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleSidebarLibPreview(track)}
+                        title={isPrev ? "Stop preview" : "Preview audio"}
+                        aria-label={isPrev ? "Stop preview" : "Preview audio"}
+                        className={`w-6 h-6 rounded-full border flex items-center justify-center cursor-pointer transition-colors ${
+                          isPrev
+                            ? "bg-amber-500 border-amber-400 text-slate-950"
+                            : "bg-slate-900 hover:bg-slate-800 border-slate-700 text-slate-200"
+                        }`}
+                      >
+                        {isPrev ? <Square size={9} fill="currentColor" /> : <Play size={9} fill="currentColor" className="ml-0.5" />}
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          <button
+            id={isDesktop ? "desktop-open-library-btn" : "open-library-btn"}
+            type="button"
+            onClick={onOpenLibrary}
+            style={
+              libraryProgress
+                ? {
+                    backgroundImage: `linear-gradient(90deg, rgba(16, 185, 129, 0.78) ${libraryProgress.percent}%, rgba(6, 78, 59, 0.25) ${libraryProgress.percent}%)`,
+                  }
+                : undefined
+            }
+            className={`w-full py-2 px-3 rounded-xl border text-xs font-bold flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
+              libraryProgress
+                ? "border-emerald-400 text-white"
+                : "bg-emerald-600/20 hover:bg-emerald-600/35 border-emerald-500/45 text-emerald-300 hover:text-white"
+            }`}
+          >
+            <Library size={14} />
+            <span>
+              {libraryProgress
+                ? `${libraryProgress.label} ${libraryProgress.percent}%`
+                : "Open Library"}
+            </span>
+          </button>
+        </div>
+      )}
 
       {/* 65+ Virtual Instruments */}
       <div className="bg-slate-900 border border-slate-800 rounded-2xl p-3 flex flex-col gap-2.5 justify-between">
@@ -1209,6 +1610,7 @@ export const EditorView: React.FC<EditorViewProps> = ({
             onClick={() => {
               const target = timelineLength * frac;
               setPlayhead(target);
+              syncPlayheadDom(target);
               if (isPlaying) resyncLiveTimeline(clips, target);
             }}
           >
@@ -1352,10 +1754,26 @@ export const EditorView: React.FC<EditorViewProps> = ({
         className="bg-slate-900/90 border border-slate-800/80 rounded-2xl p-4 flex flex-col gap-3 shadow-md"
       >
         <div className="flex items-center justify-between border-b border-slate-800/60 pb-2 gap-2 flex-wrap">
-          <span className="text-xs font-bold tracking-widest text-slate-300 flex items-center gap-1.5 uppercase font-mono">
-            <Activity size={13} className="text-blue-500" />
-            TIMELINE TRACK LAYERS ({clips.length})
-          </span>
+          <div className="flex items-center gap-2 flex-wrap">
+            <span className="text-xs font-bold tracking-widest text-slate-300 flex items-center gap-1.5 uppercase font-mono">
+              <Activity size={13} className="text-blue-500" />
+              TIMELINE TRACK LAYERS ({clips.length})
+            </span>
+            {timelineUploadProgress && (
+              <span
+                id={isDesktop ? "desktop-timeline-upload-pct" : "timeline-upload-pct"}
+                className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-blue-950/70 border border-blue-500/60 text-[10px] font-mono font-bold text-sky-300"
+              >
+                <span className="w-12 h-1.5 rounded-full bg-slate-900 overflow-hidden inline-block">
+                  <span
+                    className="block h-full bg-gradient-to-r from-blue-500 to-emerald-400 transition-all duration-100"
+                    style={{ width: `${timelineUploadProgress.percent}%` }}
+                  />
+                </span>
+                <span>{timelineUploadProgress.label} {timelineUploadProgress.percent}%</span>
+              </span>
+            )}
+          </div>
           <div className="flex items-center gap-2 flex-wrap">
             {clips.length > 0 && (
               <>
@@ -1501,6 +1919,28 @@ export const EditorView: React.FC<EditorViewProps> = ({
                           <span className="font-mono text-slate-500 mr-1">
                             {(clip.durationInCut / clip.speed).toFixed(1)}s
                           </span>
+                          {onSaveClipToLibrary && (() => {
+                            const isSaved = isClipSavedInLibrary(clip);
+                            const isToggling = Boolean(togglingSaveClipIds[clip.id]);
+                            return (
+                              <button
+                                type="button"
+                                disabled={isToggling}
+                                onClick={(ev) => {
+                                  ev.stopPropagation();
+                                  handleToggleClipSavedInLibrary(clip);
+                                }}
+                                className={`px-1.5 py-0.2 rounded text-[8px] font-mono font-black border cursor-pointer disabled:opacity-50 flex items-center gap-0.5 transition-colors ${
+                                  isSaved
+                                    ? "bg-emerald-600/35 border-emerald-500 text-emerald-300 hover:bg-rose-600/35 hover:border-rose-400 hover:text-rose-200"
+                                    : "bg-slate-900 border-slate-700 text-slate-400 hover:text-white hover:border-slate-500"
+                                }`}
+                                title={isSaved ? "Saved in Library — tap to unsave" : "Tap to save this layer permanently to Library"}
+                              >
+                                <BookmarkPlus size={9} />
+                              </button>
+                            );
+                          })()}
                           <button
                             type="button"
                             onClick={(ev) => {
@@ -1589,6 +2029,26 @@ export const EditorView: React.FC<EditorViewProps> = ({
                 />
               </div>
               <div className="flex items-center gap-1.5 flex-wrap">
+                {onSaveClipToLibrary && (() => {
+                  const isSelSaved = isClipSavedInLibrary(selectedClipDetails);
+                  const isToggling = Boolean(togglingSaveClipIds[selectedClipDetails.id]);
+                  return (
+                    <button
+                      id="clip-save-to-library-btn"
+                      type="button"
+                      disabled={isToggling}
+                      onClick={() => handleToggleClipSavedInLibrary(selectedClipDetails)}
+                      className={`px-2 py-1 rounded-lg border flex items-center gap-1 text-[11px] font-semibold cursor-pointer disabled:opacity-50 transition-colors ${
+                        isSelSaved
+                          ? "bg-emerald-600/35 border-emerald-500 text-emerald-300 hover:bg-rose-600/35 hover:border-rose-400 hover:text-rose-200"
+                          : "bg-slate-900 border-slate-700 text-slate-300 hover:text-white hover:border-slate-500"
+                      }`}
+                      title={isSelSaved ? "Saved in Library — tap to unsave" : "Tap to save selected layer permanently to Library"}
+                    >
+                      <BookmarkPlus size={12} /> {isSelSaved ? "Saved (Tap to Unsave)" : "Save to Library"}
+                    </button>
+                  );
+                })()}
                 <button
                   type="button"
                   onClick={handleReverseSelected}
@@ -2345,22 +2805,51 @@ export const EditorView: React.FC<EditorViewProps> = ({
         </div>
       </div>
 
-      {isSynthesizing && (
-        <div className="fixed inset-0 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center z-50 p-6 animate-fade-in">
-          <div className="bg-slate-900 border border-slate-800 rounded-2xl p-6 text-center max-w-xs flex flex-col items-center gap-4">
-            <div className="w-12 h-12 border-4 border-blue-500 border-t-transparent rounded-full animate-spin"></div>
-            <p className="text-xs font-semibold text-slate-200">
-              Processing audio waveform &amp; preparing studio layer...
-            </p>
+      {isSynthesizing && (() => {
+        const importPct = Math.max(0, Math.min(100, Math.round(timelineUploadProgress?.percent ?? 0)));
+        const importLabel = timelineUploadProgress?.label || "Processing";
+        return (
+          <div className="fixed inset-0 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center z-50 p-6 animate-fade-in">
+            <div className="bg-slate-900 border border-slate-700/80 rounded-2xl p-6 text-center w-full max-w-xs flex flex-col items-center gap-3.5 shadow-2xl">
+              <div className="relative w-14 h-14 flex items-center justify-center">
+                <div className="absolute inset-0 border-4 border-slate-800 rounded-full" />
+                <div className="absolute inset-0 border-4 border-blue-500 border-t-transparent rounded-full animate-spin" />
+                <span className="relative z-10 text-xs font-black font-mono text-blue-300 tabular-nums">
+                  {importPct}%
+                </span>
+              </div>
+              <div className="w-full flex flex-col gap-1.5">
+                <div className="flex items-center justify-between text-[11px] font-mono">
+                  <span className="text-slate-300 font-semibold uppercase tracking-wider">{importLabel}...</span>
+                  <span className="text-blue-400 font-black tabular-nums">{importPct}%</span>
+                </div>
+                <div className="w-full h-2 rounded-full bg-slate-950 border border-slate-800 overflow-hidden">
+                  <div
+                    className="h-full bg-gradient-to-r from-blue-500 via-cyan-400 to-emerald-400 transition-all duration-150 ease-out"
+                    style={{ width: `${importPct}%` }}
+                  />
+                </div>
+              </div>
+              <p className="text-[11px] font-medium text-slate-400 leading-snug">
+                Processing audio waveform &amp; preparing studio layer...
+              </p>
+            </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {isCustomInstrumentsOpen && (
         <CustomInstrumentsBoard
           audioContext={engine.getContext()}
           externalAnalyser={engine.getAnalyser()}
           synthDestination={engine.getMasterInput()}
+          onAddProgress={(pct, label) => {
+            if (pct === null) {
+              onTimelineUploadProgress?.(null);
+            } else {
+              onTimelineUploadProgress?.({ percent: pct, label: label || "Uploading" });
+            }
+          }}
           onAddRecordedClip={(newClip, addDirectlyToTimeline) => {
             const enrichedClip: AudioClip = {
               ...newClip,

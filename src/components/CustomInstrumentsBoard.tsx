@@ -49,6 +49,7 @@ interface CustomInstrumentsBoardProps {
   onClose: () => void;
   externalAnalyser?: AnalyserNode | null;
   synthDestination?: AudioNode | null;
+  onAddProgress?: (percent: number | null, label?: string) => void;
 }
 
 const TOTAL_WHITE_KEYS = KEYBOARD_KEYS.filter((k) => !k.isBlack).length;
@@ -73,6 +74,7 @@ export const CustomInstrumentsBoard: React.FC<CustomInstrumentsBoardProps> = ({
   onClose,
   externalAnalyser,
   synthDestination,
+  onAddProgress,
 }) => {
   const [selectedInst, setSelectedInst] = useState<CustomInstrument | null>(null);
   const [categoryFilter, setCategoryFilter] = useState<string>("all");
@@ -118,6 +120,7 @@ export const CustomInstrumentsBoard: React.FC<CustomInstrumentsBoardProps> = ({
   const activeOscillatorsRef = useRef<(() => void)[]>([]);
   const playbackTimeStartRef = useRef<number>(0);
   const pausedTimeRef = useRef<number>(0);
+  const addIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   // Master Effects State
   const [acousticSpace, setAcousticSpace] = useState<AcousticSpacePreset>("concert");
@@ -310,6 +313,7 @@ export const CustomInstrumentsBoard: React.FC<CustomInstrumentsBoardProps> = ({
     return () => {
       stopPlayback();
       if (seqTimerRef.current) clearInterval(seqTimerRef.current);
+      if (addIntervalRef.current) clearInterval(addIntervalRef.current);
     };
   }, []);
 
@@ -662,6 +666,7 @@ export const CustomInstrumentsBoard: React.FC<CustomInstrumentsBoardProps> = ({
     setIsSeqPlaying(false);
     setIsAddingProgress(true);
     setAddPercentage(0);
+    if (addToTimeline) onAddProgress?.(0, "Rendering");
 
     const minNoteTime = Math.min(...recordedNotes.map((n) => n.time));
     const trimmedNotes = recordedNotes.map((n) => ({
@@ -674,26 +679,40 @@ export const CustomInstrumentsBoard: React.FC<CustomInstrumentsBoardProps> = ({
     const sequenceDuration = Math.min(180.0, Math.max(2.0, rawEnd + Math.min(2.5, tailSeconds * 0.6)));
 
     const sampleRate = 44100;
-    const offlineCtx = new OfflineAudioContext(2, Math.ceil(sampleRate * sequenceDuration), sampleRate);
+    // @ts-ignore
+    const OfflineCtxClass = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+    const offlineCtx = new OfflineCtxClass(2, Math.max(1, Math.ceil(sampleRate * sequenceDuration)), sampleRate);
 
-    trimmedNotes.forEach((note) => {
+    const totalNotes = Math.max(1, trimmedNotes.length);
+    trimmedNotes.forEach((note, idx) => {
       if (note.percType) {
         synthesizePercussionHit(offlineCtx, note.percType, note.instrumentId, synthOptions, null, note.time);
       } else {
         synthesizeInstrumentNote(offlineCtx, note.pitch, note.instrumentId, synthOptions, null, note.time);
       }
+      if (idx % 12 === 0 || idx === totalNotes - 1) {
+        const prepPct = Math.round(((idx + 1) / totalNotes) * 35);
+        setAddPercentage(prepPct);
+        if (addToTimeline) onAddProgress?.(prepPct, "Preparing");
+      }
     });
 
-    const totalSteps = 12;
+    const totalSteps = 10;
     let currentStep = 0;
+    if (addIntervalRef.current) clearInterval(addIntervalRef.current);
     const intervalId = setInterval(async () => {
       currentStep++;
-      setAddPercentage(Math.min(100, Math.round((currentStep / totalSteps) * 100)));
+      const pct = Math.min(92, Math.round(35 + (currentStep / totalSteps) * 57));
+      setAddPercentage(pct);
+      if (addToTimeline) onAddProgress?.(pct, "Rendering");
 
       if (currentStep >= totalSteps) {
         clearInterval(intervalId);
+        addIntervalRef.current = null;
         try {
           const renderedBuffer = await offlineCtx.startRendering();
+          setAddPercentage(100);
+          if (addToTimeline) onAddProgress?.(100, "Added");
           const newClip: AudioClip = {
             id: `custom-inst-${Date.now()}`,
             name: `${selectedInst?.name || "Instrument"} Track`,
@@ -714,12 +733,14 @@ export const CustomInstrumentsBoard: React.FC<CustomInstrumentsBoardProps> = ({
           onClose();
         } catch (e) {
           console.error("Failed to render offline synthesizer buffer", e);
+          if (addToTimeline) onAddProgress?.(null);
           setBoardNotice("Audio rendering failed. Try a shorter note sequence.");
           setIsAddingProgress(false);
           setAddPercentage(0);
         }
       }
     }, 30);
+    addIntervalRef.current = intervalId;
   };
 
   const filteredInstruments = useMemo(() => {
@@ -960,14 +981,21 @@ export const CustomInstrumentsBoard: React.FC<CustomInstrumentsBoardProps> = ({
                     type="button"
                     disabled={isAddingProgress}
                     onClick={() => addRecordedProjectTrack(true)}
-                    className={`p-2 px-4 text-white text-xs font-bold rounded-xl flex items-center gap-1.5 border transition-all select-none ${
+                    style={
                       isAddingProgress
-                        ? "bg-slate-950 border-emerald-400 text-emerald-300 font-black uppercase"
-                        : "bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 border-emerald-500/60 cursor-pointer shadow-lg"
+                        ? {
+                            backgroundImage: `linear-gradient(90deg, rgba(16, 185, 129, 0.9) ${addPercentage}%, rgba(2, 6, 23, 0.95) ${addPercentage}%)`,
+                          }
+                        : undefined
+                    }
+                    className={`p-2 px-4 text-xs font-bold rounded-xl flex items-center gap-1.5 border transition-all select-none ${
+                      isAddingProgress
+                        ? "border-emerald-300 text-white font-black uppercase"
+                        : "text-white bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 border-emerald-500/60 cursor-pointer shadow-lg"
                     }`}
                   >
                     <Check size={14} className="stroke-[3px]" />
-                    <span>{isAddingProgress ? `Rendering ${addPercentage}%` : `Add to Timeline (${recordedNotes.length})`}</span>
+                    <span>{isAddingProgress ? `${addPercentage}%` : `Add to Timeline (${recordedNotes.length})`}</span>
                   </button>
                   {!isAddingProgress && (
                     <button

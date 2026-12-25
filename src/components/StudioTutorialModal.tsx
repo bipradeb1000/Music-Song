@@ -265,6 +265,8 @@ export const StudioTutorialModal: React.FC<StudioTutorialModalProps> = ({
   const musicBusRef = useRef<GainNode | null>(null);
   const chordStepRef = useRef<number>(0);
   const mediaDestRef = useRef<MediaStreamAudioDestinationNode | null>(null);
+  const recorderRef = useRef<MediaRecorder | null>(null);
+  const lastUiTimeRef = useRef<number>(0);
 
   const currentScene =
     SCENES.find((s) => currentTime >= s.start && currentTime < s.end) || SCENES[SCENES.length - 1];
@@ -351,6 +353,12 @@ export const StudioTutorialModal: React.FC<StudioTutorialModalProps> = ({
             osc.connect(g);
             g.connect(bus);
             if (mediaDestRef.current) g.connect(mediaDestRef.current);
+            osc.onended = () => {
+              try {
+                osc.disconnect();
+                g.disconnect();
+              } catch {}
+            };
             osc.start(now);
             osc.stop(now + 1.85);
           });
@@ -366,6 +374,12 @@ export const StudioTutorialModal: React.FC<StudioTutorialModalProps> = ({
         bell.connect(bellG);
         bellG.connect(bus);
         if (mediaDestRef.current) bellG.connect(mediaDestRef.current);
+        bell.onended = () => {
+          try {
+            bell.disconnect();
+            bellG.disconnect();
+          } catch {}
+        };
         bell.start(now);
         bell.stop(now + 0.45);
 
@@ -385,6 +399,17 @@ export const StudioTutorialModal: React.FC<StudioTutorialModalProps> = ({
     return () => {
       stopVoice();
       if (musicTimerRef.current) clearInterval(musicTimerRef.current);
+      if (recorderRef.current && recorderRef.current.state === "recording") {
+        try {
+          recorderRef.current.stop();
+        } catch {}
+      }
+      if (musicBusRef.current) {
+        try {
+          musicBusRef.current.disconnect();
+        } catch {}
+        musicBusRef.current = null;
+      }
     };
   }, [stopVoice]);
 
@@ -406,7 +431,11 @@ export const StudioTutorialModal: React.FC<StudioTutorialModalProps> = ({
           stopVoice();
         }
         pauseOffsetRef.current = t;
-        setCurrentTime(t);
+        // Throttle React progress bar/timer updates to ~5Hz while canvas stays silky 60fps
+        if (Math.abs(t - lastUiTimeRef.current) >= 0.2 || t >= TOTAL_DURATION) {
+          lastUiTimeRef.current = t;
+          setCurrentTime(t);
+        }
       }
 
       const canvas = canvasRef.current;
@@ -1251,6 +1280,7 @@ export const StudioTutorialModal: React.FC<StudioTutorialModalProps> = ({
   const handleSeek = (sec: number) => {
     const clamped = Math.max(0, Math.min(TOTAL_DURATION, sec));
     pauseOffsetRef.current = clamped;
+    lastUiTimeRef.current = clamped;
     startWallRef.current = performance.now() - clamped * 1000;
     setCurrentTime(clamped);
     const nextScene = SCENES.find((s) => clamped >= s.start && clamped < s.end) || SCENES[SCENES.length - 1];
@@ -1274,13 +1304,21 @@ export const StudioTutorialModal: React.FC<StudioTutorialModalProps> = ({
       mediaDestRef.current = dest;
       const canvasStream = canvas.captureStream(30);
       const combined = new MediaStream([...canvasStream.getVideoTracks(), ...dest.stream.getAudioTracks()]);
-      const recorder = new MediaRecorder(combined, { mimeType: "video/webm" });
+      const candidates = ["video/webm;codecs=vp9,opus", "video/webm;codecs=vp8,opus", "video/webm"];
+      const supportedMime = candidates.find(
+        (m) => typeof MediaRecorder.isTypeSupported === "function" && MediaRecorder.isTypeSupported(m)
+      );
+      const recorder = supportedMime
+        ? new MediaRecorder(combined, { mimeType: supportedMime })
+        : new MediaRecorder(combined);
+      recorderRef.current = recorder;
       const chunks: Blob[] = [];
       recorder.ondataavailable = (e) => {
         if (e.data.size > 0) chunks.push(e.data);
       };
       recorder.onstop = () => {
         mediaDestRef.current = null;
+        recorderRef.current = null;
         const blob = new Blob(chunks, { type: "video/webm" });
         const url = URL.createObjectURL(blob);
         const a = document.createElement("a");
