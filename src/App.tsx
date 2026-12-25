@@ -1,12 +1,66 @@
-import React, { useState, useRef } from "react";
-import { Music, Activity, Keyboard, X } from "lucide-react";
+import React, { useState, useRef, useEffect, useCallback } from "react";
+import { Music, Activity, Keyboard, X, Library, Settings, Loader2 } from "lucide-react";
 import { MobileFrame } from "./components/MobileFrame";
 import { EditorView } from "./components/EditorView";
 import { PlayerView } from "./components/PlayerView";
 import { PWAInstallButton } from "./components/PWAInstallButton";
 import { OfflineIndicator } from "./components/OfflineIndicator";
 import { StudioTutorialModal } from "./components/StudioTutorialModal";
+import { LibraryModal } from "./components/LibraryModal";
+import { LoginScreen } from "./components/LoginScreen";
+import { AccountSettingsModal } from "./components/AccountSettingsModal";
+import {
+  SyncLibraryModal,
+  ShareSongsModal,
+  IncomingRequestsPopup,
+} from "./components/SyncShareModals";
 import { AudioEngine } from "./utils/audioEngine";
+import {
+  UserAccount,
+  StoredAccountSession,
+  SyncOverviewDto,
+  ShareOverviewDto,
+  getActiveSessionToken,
+  setActiveSessionToken,
+  getSavedSessions,
+  upsertSavedSession,
+  removeSavedSession,
+  updateSavedSessionAccount,
+  fetchCurrentAccount,
+  logoutAccountApi,
+  deleteAccountApi,
+  exchangeGoogleOAuthTicket,
+  listCloudTracksApi,
+  uploadTrackToCloud,
+  downloadCloudTrackBlob,
+  renameCloudTrackApi,
+  reorderCloudTracksApi,
+  deleteCloudTrackApi,
+  getSyncOverviewApi,
+  getShareOverviewApi,
+  respondSyncRequestApi,
+  respondShareRequestApi,
+} from "./utils/authApi";
+import {
+  LibraryTrackMeta,
+  LibraryTrackRecord,
+  listLibraryTracks,
+  saveLibraryTrack,
+  getLibraryTrack,
+  renameLibraryTrack,
+  deleteLibraryTrack,
+  updateLibraryTrackMeta,
+  getLibraryObjectUrl,
+  updateLibraryTrackOrders,
+  setActiveLibraryAccount,
+  deleteAccountLibraryDatabase,
+  listLegacyLibraryTracks,
+  clearLegacyLibraryDatabase,
+  encodeAudioBufferToWavBlobAsync,
+  readFileArrayBufferWithProgress,
+  sliceAudioBufferForClip,
+  inferAudioExtension,
+} from "./utils/libraryStore";
 import { AudioClip, EqualizerSettings, DynamicAudioSettings, VoiceSettings } from "./types";
 
 interface HistorySnapshot {
@@ -83,8 +137,696 @@ export default function App() {
   };
 
   const [clips, setClips] = useState<AudioClip[]>([]);
+  const [authChecking, setAuthChecking] = useState(true);
+  const [currentAccount, setCurrentAccount] = useState<UserAccount | null>(null);
+  const [oauthError, setOauthError] = useState<string | null>(null);
+  const [savedSessions, setSavedSessions] = useState<StoredAccountSession[]>(() => getSavedSessions());
+  const [showSwitchAccountModal, setShowSwitchAccountModal] = useState(false);
+  const [showSettingsModal, setShowSettingsModal] = useState(false);
+  const [syncStatus, setSyncStatus] = useState<"idle" | "syncing" | "synced" | "offline" | "error">("idle");
+  const [lastSyncError, setLastSyncError] = useState<string | null>(null);
+  const [syncOverview, setSyncOverview] = useState<SyncOverviewDto | null>(null);
+  const [shareOverview, setShareOverview] = useState<ShareOverviewDto | null>(null);
+  const [showSyncModal, setShowSyncModal] = useState(false);
+  const [shareModalTracks, setShareModalTracks] = useState<Array<{ id: string; name: string }> | null>(null);
+  const syncInFlightRef = useRef(false);
+  const pendingResyncRef = useRef(false);
+
+  const pendingUploadsKey = (accountId: string) => `mse_pending_uploads_${accountId}`;
+  const getPendingUploadIds = (accountId: string): Set<string> => {
+    try {
+      const raw = localStorage.getItem(pendingUploadsKey(accountId));
+      const arr = raw ? JSON.parse(raw) : [];
+      return new Set(Array.isArray(arr) ? arr.filter((x) => typeof x === "string") : []);
+    } catch {
+      return new Set();
+    }
+  };
+  const addPendingUploadId = (accountId: string, trackId: string) => {
+    try {
+      const set = getPendingUploadIds(accountId);
+      set.add(trackId);
+      localStorage.setItem(pendingUploadsKey(accountId), JSON.stringify(Array.from(set)));
+    } catch {}
+  };
+  const removePendingUploadId = (accountId: string, trackId: string) => {
+    try {
+      const set = getPendingUploadIds(accountId);
+      if (set.delete(trackId)) {
+        localStorage.setItem(pendingUploadsKey(accountId), JSON.stringify(Array.from(set)));
+      }
+    } catch {}
+  };
+
   const [showShortcutsModal, setShowShortcutsModal] = useState(false);
   const [showTutorialModal, setShowTutorialModal] = useState(false);
+  const [showLibraryModal, setShowLibraryModal] = useState(false);
+  const [libraryTracks, setLibraryTracks] = useState<LibraryTrackMeta[]>([]);
+  const [libraryProgress, setLibraryProgress] = useState<{ percent: number; label: string } | null>(null);
+  const [timelineUploadProgress, setTimelineUploadProgress] = useState<{ percent: number; label: string } | null>(null);
+  const [finalizeError, setFinalizeError] = useState<string | null>(null);
+  const progressClearTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const timelineProgressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // Instant streaming HTMLAudioElement queue for zero-delay single, serial & loop Library playback
+  const libAudioRef = useRef<HTMLAudioElement | null>(null);
+  const libQueueRef = useRef<string[]>([]);
+  const libQueueIdxRef = useRef<number>(0);
+  const libQueueModeRef = useRef<"single" | "all_loop" | "selected_loop" | null>(null);
+  const [libPlayingTrackId, setLibPlayingTrackId] = useState<string | null>(null);
+  const [libQueueMode, setLibQueueMode] = useState<"single" | "all_loop" | "selected_loop" | null>(null);
+
+  const stopLibraryPlayback = () => {
+    const audio = libAudioRef.current;
+    if (audio) {
+      audio.onended = null;
+      audio.onerror = null;
+      try {
+        audio.pause();
+        audio.currentTime = 0;
+      } catch {}
+    }
+    libQueueRef.current = [];
+    libQueueIdxRef.current = 0;
+    libQueueModeRef.current = null;
+    setLibPlayingTrackId(null);
+    setLibQueueMode(null);
+  };
+
+  const startQueueItem = async (idx: number) => {
+    const queue = libQueueRef.current;
+    if (queue.length === 0) {
+      stopLibraryPlayback();
+      return;
+    }
+    const safeIdx = idx % queue.length;
+    libQueueIdxRef.current = safeIdx;
+    const trackId = queue[safeIdx];
+    const url = await getLibraryObjectUrl(trackId);
+    if (!url) {
+      stopLibraryPlayback();
+      return;
+    }
+    if (!libAudioRef.current) {
+      libAudioRef.current = new Audio();
+      libAudioRef.current.preload = "auto";
+    }
+    const audio = libAudioRef.current;
+    audio.onended = () => {
+      const mode = libQueueModeRef.current;
+      if (mode === "all_loop" || mode === "selected_loop") {
+        startQueueItem((libQueueIdxRef.current + 1) % libQueueRef.current.length);
+      } else {
+        stopLibraryPlayback();
+      }
+    };
+    audio.onerror = () => {
+      const mode = libQueueModeRef.current;
+      if ((mode === "all_loop" || mode === "selected_loop") && libQueueRef.current.length > 1) {
+        startQueueItem((libQueueIdxRef.current + 1) % libQueueRef.current.length);
+      } else {
+        stopLibraryPlayback();
+      }
+    };
+    if (audio.src !== url) {
+      audio.src = url;
+    } else {
+      audio.currentTime = 0;
+    }
+    setLibPlayingTrackId(trackId);
+    try {
+      await audio.play();
+    } catch {
+      stopLibraryPlayback();
+    }
+  };
+
+  const playLibraryTrackInstant = (trackId: string) => {
+    if (libPlayingTrackId === trackId && libQueueModeRef.current === "single") {
+      stopLibraryPlayback();
+      return;
+    }
+    stopLibraryPlayback();
+    libQueueRef.current = [trackId];
+    libQueueModeRef.current = "single";
+    setLibQueueMode("single");
+    startQueueItem(0);
+  };
+
+  const playLibraryQueue = (trackIds: string[], mode: "all_loop" | "selected_loop") => {
+    if (trackIds.length === 0) return;
+    if (libQueueModeRef.current === mode) {
+      stopLibraryPlayback();
+      return;
+    }
+    stopLibraryPlayback();
+    libQueueRef.current = [...trackIds];
+    libQueueModeRef.current = mode;
+    setLibQueueMode(mode);
+    startQueueItem(0);
+  };
+
+  const refreshLibraryTracks = async (): Promise<LibraryTrackMeta[]> => {
+    const list = await listLibraryTracks();
+    setLibraryTracks(list);
+    return list;
+  };
+
+  const setProgressClamped = (percent: number, label: string) => {
+    if (progressClearTimerRef.current) {
+      clearTimeout(progressClearTimerRef.current);
+      progressClearTimerRef.current = null;
+    }
+    setLibraryProgress({ percent: Math.max(0, Math.min(100, Math.round(percent))), label });
+  };
+
+  const finishLibraryProgress = () => {
+    setProgressClamped(100, "Saved");
+    progressClearTimerRef.current = setTimeout(() => {
+      setLibraryProgress(null);
+      progressClearTimerRef.current = null;
+    }, 550);
+  };
+
+  const updateTimelineUploadProgress = (progress: { percent: number; label: string } | null) => {
+    if (timelineProgressTimerRef.current) {
+      clearTimeout(timelineProgressTimerRef.current);
+      timelineProgressTimerRef.current = null;
+    }
+    if (!progress) {
+      setTimelineUploadProgress(null);
+      return;
+    }
+    const clamped = Math.max(0, Math.min(100, Math.round(progress.percent)));
+    setTimelineUploadProgress({ percent: clamped, label: progress.label });
+    if (clamped >= 100) {
+      timelineProgressTimerRef.current = setTimeout(() => {
+        setTimelineUploadProgress(null);
+        timelineProgressTimerRef.current = null;
+      }, 500);
+    }
+  };
+
+  const handleReorderLibraryTracks = async (orderedIds: string[]) => {
+    const byId = new Map<string, LibraryTrackMeta>(libraryTracks.map((t) => [t.id, t]));
+    const reordered: LibraryTrackMeta[] = [];
+    orderedIds.forEach((id, idx) => {
+      const meta = byId.get(id);
+      if (meta) reordered.push({ ...meta, order: idx });
+    });
+    if (reordered.length > 0) {
+      setLibraryTracks(reordered);
+    }
+    await updateLibraryTrackOrders(orderedIds);
+    if (currentAccount) {
+      try {
+        await reorderCloudTracksApi(orderedIds);
+      } catch (err) {
+        console.warn("Could not sync track order to cloud:", err);
+      }
+    }
+  };
+
+  const handleRenameLibraryTrack = async (trackId: string, nextName: string) => {
+    await renameLibraryTrack(trackId, nextName);
+    await refreshLibraryTracks();
+    if (currentAccount) {
+      try {
+        await renameCloudTrackApi(trackId, nextName);
+      } catch (err) {
+        console.warn("Could not sync track rename to cloud:", err);
+      }
+    }
+  };
+
+  const handleDeleteLibraryTracks = async (trackIds: string[]) => {
+    for (const id of trackIds) {
+      await deleteLibraryTrack(id);
+      if (currentAccount) {
+        removePendingUploadId(currentAccount.id, id);
+        try {
+          await deleteCloudTrackApi(id);
+        } catch (err) {
+          console.warn("Could not sync track delete to cloud:", err);
+        }
+      }
+    }
+    await refreshLibraryTracks();
+  };
+
+  const syncAccountLibrary = useCallback(async (account: UserAccount, opts?: { silent?: boolean }) => {
+    if (syncInFlightRef.current) {
+      // Queue another pass so NO realtime event from a peer/share is ever dropped
+      pendingResyncRef.current = true;
+      return;
+    }
+    syncInFlightRef.current = true;
+    const silent = Boolean(opts?.silent);
+    if (!silent) setSyncStatus("syncing");
+    setLastSyncError(null);
+    setActiveLibraryAccount(account.id);
+
+    try {
+      // One-time safe migration of pre-login local tracks into the first signed-in account
+      const legacyRecords = await listLegacyLibraryTracks();
+      if (legacyRecords.length > 0) {
+        for (const leg of legacyRecords) {
+          await saveLibraryTrack(leg);
+          addPendingUploadId(account.id, leg.id);
+        }
+        await clearLegacyLibraryDatabase();
+      }
+
+      const localList = await listLibraryTracks();
+      const { tracks: remoteList } = await listCloudTracksApi();
+      const localMap = new Map(localList.map((t) => [t.id, t]));
+      const remoteMap = new Map(remoteList.map((t) => [t.id, t]));
+      const pendingIds = getPendingUploadIds(account.id);
+
+      let didMutateLocal = false;
+
+      // 1. Delete local tracks removed on server (unless still pending upload)
+      const toDeleteLocally = localList.filter((l) => !remoteMap.has(l.id) && !pendingIds.has(l.id));
+      for (const stale of toDeleteLocally) {
+        if (libPlayingTrackId === stale.id) stopLibraryPlayback();
+        await deleteLibraryTrack(stale.id);
+        didMutateLocal = true;
+      }
+
+      // 2. Update metadata (name, order, sharedFrom) for existing tracks that changed remotely
+      for (const remote of remoteList) {
+        const local = localMap.get(remote.id);
+        if (!local) continue;
+        const nameChanged = local.name !== remote.name;
+        const orderChanged = local.order !== remote.order;
+        const sharedChanged =
+          (local.sharedFrom?.accountId || "") !== (remote.sharedFrom?.accountId || "") ||
+          (local.sharedFrom?.email || "") !== (remote.sharedFrom?.email || "");
+        if (nameChanged || orderChanged || sharedChanged) {
+          await updateLibraryTrackMeta(remote.id, {
+            name: remote.name,
+            order: remote.order,
+            sharedFrom: remote.sharedFrom,
+          });
+          didMutateLocal = true;
+        }
+      }
+
+      // 3. Download remote tracks missing locally
+      const toDownload = remoteList.filter((r) => !localMap.has(r.id));
+      for (let i = 0; i < toDownload.length; i++) {
+        const remote = toDownload[i];
+        const base = (i / Math.max(1, toDownload.length)) * 85;
+        setProgressClamped(base + 5, "Syncing");
+        const blob = await downloadCloudTrackBlob(
+          remote.id,
+          remote.mimeType,
+          remote.sizeBytes,
+          (ratio) => setProgressClamped(base + ratio * (85 / Math.max(1, toDownload.length)), "Syncing")
+        );
+        await saveLibraryTrack({
+          id: remote.id,
+          name: remote.name,
+          trackId: remote.trackId,
+          source: remote.source,
+          mimeType: remote.mimeType,
+          fileExt: remote.fileExt,
+          sizeBytes: blob.size || remote.sizeBytes,
+          duration: remote.duration,
+          sampleRate: remote.sampleRate,
+          channels: remote.channels,
+          createdAt: remote.createdAt,
+          order: remote.order,
+          waveformPeaks: remote.waveformPeaks || [],
+          sharedFrom: remote.sharedFrom,
+          blob,
+        });
+        didMutateLocal = true;
+      }
+
+      // 4. Upload local tracks explicitly marked pending upload (never resurrect deleted remote tracks!)
+      const toUpload = localList.filter((l) => !remoteMap.has(l.id) && pendingIds.has(l.id));
+      for (let i = 0; i < toUpload.length; i++) {
+        const meta = toUpload[i];
+        const record = await getLibraryTrack(meta.id);
+        if (!record) {
+          removePendingUploadId(account.id, meta.id);
+          continue;
+        }
+        const base = (i / Math.max(1, toUpload.length)) * 90;
+        setProgressClamped(base + 5, "Uploading");
+        await uploadTrackToCloud(record, (ratio) =>
+          setProgressClamped(base + ratio * (90 / Math.max(1, toUpload.length)), "Uploading")
+        );
+        removePendingUploadId(account.id, meta.id);
+      }
+
+      // Clear any pending flag for IDs already present remotely
+      for (const remote of remoteList) {
+        if (pendingIds.has(remote.id)) {
+          removePendingUploadId(account.id, remote.id);
+        }
+      }
+
+      if (toDownload.length > 0 || toUpload.length > 0) {
+        finishLibraryProgress();
+      }
+
+      // Refresh final list sorted strictly to match server order
+      if (didMutateLocal || !silent || toUpload.length > 0 || toDeleteLocally.length > 0) {
+        const merged = await listLibraryTracks();
+        merged.sort((a, b) => {
+          const ao = typeof a.order === "number" ? a.order : Number.MAX_SAFE_INTEGER;
+          const bo = typeof b.order === "number" ? b.order : Number.MAX_SAFE_INTEGER;
+          if (ao !== bo) return ao - bo;
+          return b.createdAt - a.createdAt;
+        });
+        setLibraryTracks(merged);
+      }
+      setSyncStatus("synced");
+    } catch (err) {
+      console.warn("Cloud sync error:", err);
+      if (!silent) setLibraryProgress(null);
+      if (typeof navigator !== "undefined" && !navigator.onLine) {
+        setSyncStatus("offline");
+        setLastSyncError("Offline — showing cached device tracks.");
+      } else {
+        setSyncStatus("error");
+        setLastSyncError(err instanceof Error ? err.message : "Cloud sync failed.");
+      }
+    } finally {
+      syncInFlightRef.current = false;
+      if (pendingResyncRef.current) {
+        pendingResyncRef.current = false;
+        syncAccountLibrary(account, { silent: true }).catch(() => {});
+      }
+    }
+  }, [libPlayingTrackId]);
+
+  const handleEnsureTracksUploaded = async (trackIds: string[]): Promise<void> => {
+    if (!currentAccount || trackIds.length === 0) return;
+    const { tracks: remoteList } = await listCloudTracksApi();
+    const remoteSet = new Set(remoteList.map((r) => r.id));
+    for (const id of trackIds) {
+      if (remoteSet.has(id)) continue;
+      const record = await getLibraryTrack(id);
+      if (!record) continue;
+      setProgressClamped(10, "Uploading");
+      await uploadTrackToCloud(record, (ratio) => setProgressClamped(10 + ratio * 85, "Uploading"));
+      removePendingUploadId(currentAccount.id, id);
+    }
+    finishLibraryProgress();
+  };
+
+  const handleUploadLibraryTracksToTimeline = async (trackIds: string[]): Promise<number> => {
+    if (trackIds.length === 0) return 0;
+    const ctx = engineRef.current.getContext();
+    const total = trackIds.length;
+    const addedClips: AudioClip[] = [];
+    try {
+      for (let i = 0; i < total; i++) {
+        const id = trackIds[i];
+        const base = (i / total) * 100;
+        const span = 100 / total;
+        updateTimelineUploadProgress({ percent: base + 5, label: "Loading" });
+        const record = await getLibraryTrack(id);
+        if (!record) continue;
+        updateTimelineUploadProgress({ percent: base + span * 0.4, label: "Loading" });
+        const arr = await record.blob.arrayBuffer();
+        updateTimelineUploadProgress({ percent: base + span * 0.72, label: "Decoding" });
+        const decoded = await ctx.decodeAudioData(arr);
+        updateTimelineUploadProgress({ percent: base + span * 0.92, label: "Adding" });
+        addedClips.push({
+          id: `lib-clip-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 6)}`,
+          name: record.name,
+          trackId: record.trackId || "user",
+          buffer: decoded,
+          duration: decoded.duration,
+          startOffset: 0,
+          startInCut: 0,
+          durationInCut: decoded.duration,
+          speed: 1.0,
+          volume: 1.0,
+          pan: 0,
+          waveformPeaks: engineRef.current.computeWaveformPeaks(decoded),
+          equalizer: {
+            isEnabled: true,
+            hz60: 0,
+            hz230: 0,
+            hz910: 0,
+            hz3600: 0,
+            hz14000: 0,
+            isBassBoost: false,
+            isSurroundSound: false,
+          },
+          dynamicAudio: { lowFreq: 1.0, medFreq: 1.0, highFreq: 1.0 },
+        });
+      }
+      if (addedClips.length > 0) {
+        updateClipsWithHistory((prev) => [...prev, ...addedClips]);
+        if (isFinalized) {
+          setIsFinalized(false);
+          if (window.history.state?.view === "player") {
+            window.history.back();
+          }
+        }
+      }
+      updateTimelineUploadProgress({ percent: 100, label: "Added" });
+      return addedClips.length;
+    } catch (err) {
+      updateTimelineUploadProgress(null);
+      throw err;
+    }
+  };
+
+  const refreshSyncAndShare = useCallback(async () => {
+    try {
+      const [sy, sh] = await Promise.all([getSyncOverviewApi(), getShareOverviewApi()]);
+      setSyncOverview(sy);
+      setShareOverview(sh);
+    } catch {}
+  }, []);
+
+  useEffect(() => {
+    if (!currentAccount) {
+      setSyncOverview(null);
+      setShareOverview(null);
+      return;
+    }
+    refreshSyncAndShare();
+
+    // Realtime Server-Sent Events subscription (<100ms instant updates across synced accounts & devices)
+    const token = getActiveSessionToken();
+    let es: EventSource | null = null;
+    if (token && typeof EventSource !== "undefined") {
+      es = new EventSource(`/api/events?token=${encodeURIComponent(token)}`);
+      es.addEventListener("library:changed", () => {
+        syncAccountLibrary(currentAccount, { silent: true }).catch(() => {});
+      });
+      es.addEventListener("sync:changed", () => {
+        refreshSyncAndShare();
+      });
+      es.addEventListener("share:changed", () => {
+        refreshSyncAndShare();
+      });
+    }
+
+    // Safety fallback poll every 15s (syncs both requests & library silently)
+    const timer = setInterval(() => {
+      refreshSyncAndShare();
+      syncAccountLibrary(currentAccount, { silent: true }).catch(() => {});
+    }, 15000);
+    return () => {
+      clearInterval(timer);
+      if (es) es.close();
+    };
+  }, [currentAccount, refreshSyncAndShare, syncAccountLibrary]);
+
+  const handleRespondSyncRequest = async (requestId: string, action: "accept" | "reject") => {
+    const updated = await respondSyncRequestApi(requestId, action);
+    setSyncOverview(updated);
+    if (action === "accept" && currentAccount) {
+      await syncAccountLibrary(currentAccount);
+    }
+  };
+
+  const handleRespondShareRequest = async (requestId: string, action: "accept" | "reject") => {
+    const updated = await respondShareRequestApi(requestId, action);
+    setShareOverview(updated);
+    if (action === "accept" && currentAccount) {
+      await syncAccountLibrary(currentAccount);
+    }
+  };
+
+  const handleOpenSyncModal = () => {
+    refreshSyncAndShare();
+    setShowSyncModal(true);
+  };
+
+  const handleOpenShareModal = (tracks: Array<{ id: string; name: string }>) => {
+    refreshSyncAndShare();
+    setShareModalTracks(tracks);
+  };
+
+  useEffect(() => {
+    let cancelled = false;
+    const bootstrapAuth = async () => {
+      // Handle Google OAuth redirect hash fragment first (never sent to server logs)
+      if (typeof window !== "undefined" && window.location.hash) {
+        const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ""));
+        const oauthTicket = hashParams.get("oauth_ticket");
+        const oauthErrMsg = hashParams.get("oauth_error");
+        if (oauthTicket || oauthErrMsg) {
+          window.history.replaceState(null, "", window.location.pathname + window.location.search);
+          if (oauthErrMsg) {
+            if (!cancelled) {
+              setOauthError(oauthErrMsg);
+              setFinalizeError(oauthErrMsg);
+            }
+          } else if (oauthTicket) {
+            try {
+              const exchanged = await exchangeGoogleOAuthTicket(oauthTicket);
+              if (cancelled) return;
+              if (exchanged.purpose === "login" && exchanged.token) {
+                upsertSavedSession({ token: exchanged.token, account: exchanged.account });
+                setSavedSessions(getSavedSessions());
+                setCurrentAccount(exchanged.account);
+                setAuthChecking(false);
+                syncAccountLibrary(exchanged.account).catch(() => {});
+                return;
+              }
+              if (exchanged.purpose === "change_email") {
+                updateSavedSessionAccount(exchanged.account);
+                setSavedSessions(getSavedSessions());
+                setCurrentAccount(exchanged.account);
+              }
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : "Google OAuth login failed.";
+              if (!cancelled) {
+                setOauthError(msg);
+                setFinalizeError(msg);
+              }
+            }
+          }
+        }
+      }
+
+      const token = getActiveSessionToken();
+      if (!token) {
+        if (!cancelled) {
+          setCurrentAccount(null);
+          setAuthChecking(false);
+        }
+        return;
+      }
+      try {
+        const { account } = await fetchCurrentAccount(token);
+        if (cancelled) return;
+        upsertSavedSession({ token, account });
+        setSavedSessions(getSavedSessions());
+        setCurrentAccount(account);
+        setAuthChecking(false);
+        syncAccountLibrary(account).catch(() => {});
+      } catch (err: any) {
+        if (cancelled) return;
+        if (err?.status === 401) {
+          removeSavedSession(token);
+          setActiveSessionToken("");
+          setSavedSessions(getSavedSessions());
+          setCurrentAccount(null);
+        } else {
+          // Offline or temporary server error: keep locally stored session if available
+          const cached = getSavedSessions().find((s) => s.token === token);
+          if (cached) {
+            setCurrentAccount(cached.account);
+            setActiveLibraryAccount(cached.account.id);
+            refreshLibraryTracks().catch(() => {});
+            setSyncStatus("offline");
+          } else {
+            setCurrentAccount(null);
+          }
+        }
+        setAuthChecking(false);
+      }
+    };
+    bootstrapAuth();
+    return () => {
+      cancelled = true;
+      stopLibraryPlayback();
+      if (progressClearTimerRef.current) clearTimeout(progressClearTimerRef.current);
+      if (timelineProgressTimerRef.current) clearTimeout(timelineProgressTimerRef.current);
+    };
+  }, [syncAccountLibrary]);
+
+  const handleAuthenticated = async (token: string, account: UserAccount) => {
+    stopLibraryPlayback();
+    engineRef.current.stopPlayingTimeline();
+    upsertSavedSession({ token, account });
+    setSavedSessions(getSavedSessions());
+    setCurrentAccount(account);
+    setShowSwitchAccountModal(false);
+    setShowSettingsModal(false);
+    setShowLibraryModal(false);
+    setClips([]);
+    setIsFinalized(false);
+    setActiveLibraryAccount(account.id);
+    await syncAccountLibrary(account);
+  };
+
+  const handleSelectSavedSession = async (sess: StoredAccountSession) => {
+    try {
+      const { account } = await fetchCurrentAccount(sess.token);
+      await handleAuthenticated(sess.token, account);
+    } catch {
+      removeSavedSession(sess.token);
+      setSavedSessions(getSavedSessions());
+      setShowSwitchAccountModal(true);
+    }
+  };
+
+  const handleAccountUpdated = (updated: UserAccount) => {
+    setCurrentAccount(updated);
+    updateSavedSessionAccount(updated);
+    setSavedSessions(getSavedSessions());
+  };
+
+  const handleLogout = async () => {
+    const token = getActiveSessionToken();
+    try {
+      if (token) await logoutAccountApi(token);
+    } catch {}
+    if (token) removeSavedSession(token);
+    setActiveSessionToken("");
+    setSavedSessions(getSavedSessions());
+    stopLibraryPlayback();
+    engineRef.current.stopPlayingTimeline();
+    setActiveLibraryAccount(null);
+    setLibraryTracks([]);
+    setClips([]);
+    setIsFinalized(false);
+    setShowSettingsModal(false);
+    setShowLibraryModal(false);
+    setCurrentAccount(null);
+  };
+
+  const handleDeleteAccount = async () => {
+    if (!currentAccount) return;
+    const deletedId = currentAccount.id;
+    await deleteAccountApi();
+    removeSavedSession(deletedId);
+    setActiveSessionToken("");
+    setSavedSessions(getSavedSessions());
+    stopLibraryPlayback();
+    engineRef.current.stopPlayingTimeline();
+    await deleteAccountLibraryDatabase(deletedId);
+    setActiveLibraryAccount(null);
+    setLibraryTracks([]);
+    setClips([]);
+    setIsFinalized(false);
+    setShowSettingsModal(false);
+    setShowLibraryModal(false);
+    setCurrentAccount(null);
+  };
 
   // State parameters for equalizer settings
   const [equalizer, setEqualizer] = useState<EqualizerSettings>({
@@ -122,13 +864,32 @@ export default function App() {
   // Pre-interaction snapshot to record clean history checkpoints for range sliders on drag-complete
   const preInteractionSnapshotRef = useRef<HistorySnapshot | null>(null);
 
+  // Latest-state refs so history checkpoints are pushed strictly OUTSIDE React state updaters (StrictMode-safe)
+  const clipsRef = useRef(clips);
+  clipsRef.current = clips;
+  const equalizerRef = useRef(equalizer);
+  equalizerRef.current = equalizer;
+  const dynamicAudioRef = useRef(dynamicAudio);
+  dynamicAudioRef.current = dynamicAudio;
+  const voiceSettingsRef = useRef(voiceSettings);
+  voiceSettingsRef.current = voiceSettings;
+
+  const pushUndoSnapshot = (snapshot: HistorySnapshot) => {
+    setUndoStack((prevUndo) => {
+      const nextUndo = [...prevUndo, snapshot];
+      if (nextUndo.length > 50) nextUndo.shift();
+      return nextUndo;
+    });
+    setRedoStack([]);
+  };
+
   const takeInteractionSnapshot = () => {
     if (preInteractionSnapshotRef.current) return;
     preInteractionSnapshotRef.current = {
-      clips: cloneClips(clips),
-      equalizer: { ...equalizer },
-      dynamicAudio: { ...dynamicAudio },
-      voiceSettings: { ...voiceSettings },
+      clips: cloneClips(clipsRef.current),
+      equalizer: { ...equalizerRef.current },
+      dynamicAudio: { ...dynamicAudioRef.current },
+      voiceSettings: { ...voiceSettingsRef.current },
     };
   };
 
@@ -136,131 +897,101 @@ export default function App() {
     if (!preInteractionSnapshotRef.current) return;
 
     const current: HistorySnapshot = {
-      clips: cloneClips(clips),
-      equalizer: { ...equalizer },
-      dynamicAudio: { ...dynamicAudio },
-      voiceSettings: { ...voiceSettings },
+      clips: cloneClips(clipsRef.current),
+      equalizer: { ...equalizerRef.current },
+      dynamicAudio: { ...dynamicAudioRef.current },
+      voiceSettings: { ...voiceSettingsRef.current },
     };
 
     const hasChanged =
       snapshotSignature(preInteractionSnapshotRef.current) !== snapshotSignature(current);
     if (hasChanged) {
-      const saved = preInteractionSnapshotRef.current;
-      setUndoStack((prev) => {
-        const next = [...prev, saved];
-        if (next.length > 50) next.shift();
-        return next;
-      });
-      setRedoStack([]);
+      pushUndoSnapshot(preInteractionSnapshotRef.current);
     }
     preInteractionSnapshotRef.current = null;
   };
 
-  // Wrapper setters that automatically record history for non-sliding instant actions
+  // Wrapper setters that record history outside updaters (no duplicate StrictMode snapshots)
   const updateClipsWithHistory = (value: React.SetStateAction<AudioClip[]>) => {
-    setClips((prev) => {
-      const next = typeof value === "function" ? (value as (p: AudioClip[]) => AudioClip[])(prev) : value;
-      const prevSig = snapshotSignature({
-        clips: prev,
-        equalizer,
-        dynamicAudio,
-        voiceSettings,
-      });
-      const nextSig = snapshotSignature({
-        clips: next,
-        equalizer,
-        dynamicAudio,
-        voiceSettings,
-      });
-
-      if (prevSig !== nextSig && !preInteractionSnapshotRef.current) {
-        const snapshot: HistorySnapshot = {
-          clips: cloneClips(prev),
-          equalizer: { ...equalizer },
-          dynamicAudio: { ...dynamicAudio },
-          voiceSettings: { ...voiceSettings },
-        };
-        setUndoStack((prevUndo) => {
-          const nextUndo = [...prevUndo, snapshot];
-          if (nextUndo.length > 50) nextUndo.shift();
-          return nextUndo;
-        });
-        setRedoStack([]);
-      }
-      return next;
+    const prev = clipsRef.current;
+    const next = typeof value === "function" ? (value as (p: AudioClip[]) => AudioClip[])(prev) : value;
+    const prevSig = snapshotSignature({
+      clips: prev,
+      equalizer: equalizerRef.current,
+      dynamicAudio: dynamicAudioRef.current,
+      voiceSettings: voiceSettingsRef.current,
     });
+    const nextSig = snapshotSignature({
+      clips: next,
+      equalizer: equalizerRef.current,
+      dynamicAudio: dynamicAudioRef.current,
+      voiceSettings: voiceSettingsRef.current,
+    });
+
+    if (prevSig !== nextSig && !preInteractionSnapshotRef.current) {
+      pushUndoSnapshot({
+        clips: cloneClips(prev),
+        equalizer: { ...equalizerRef.current },
+        dynamicAudio: { ...dynamicAudioRef.current },
+        voiceSettings: { ...voiceSettingsRef.current },
+      });
+    }
+    clipsRef.current = next;
+    setClips(next);
   };
 
   const updateEqualizerWithHistory = (value: React.SetStateAction<EqualizerSettings>) => {
-    setEqualizer((prev) => {
-      const next =
-        typeof value === "function"
-          ? (value as (p: EqualizerSettings) => EqualizerSettings)(prev)
-          : value;
-      if (JSON.stringify(prev) !== JSON.stringify(next) && !preInteractionSnapshotRef.current) {
-        const snapshot: HistorySnapshot = {
-          clips: cloneClips(clips),
-          equalizer: { ...prev },
-          dynamicAudio: { ...dynamicAudio },
-          voiceSettings: { ...voiceSettings },
-        };
-        setUndoStack((prevUndo) => {
-          const nextUndo = [...prevUndo, snapshot];
-          if (nextUndo.length > 50) nextUndo.shift();
-          return nextUndo;
-        });
-        setRedoStack([]);
-      }
-      return next;
-    });
+    const prev = equalizerRef.current;
+    const next =
+      typeof value === "function"
+        ? (value as (p: EqualizerSettings) => EqualizerSettings)(prev)
+        : value;
+    if (JSON.stringify(prev) !== JSON.stringify(next) && !preInteractionSnapshotRef.current) {
+      pushUndoSnapshot({
+        clips: cloneClips(clipsRef.current),
+        equalizer: { ...prev },
+        dynamicAudio: { ...dynamicAudioRef.current },
+        voiceSettings: { ...voiceSettingsRef.current },
+      });
+    }
+    equalizerRef.current = next;
+    setEqualizer(next);
   };
 
   const updateDynamicAudioWithHistory = (value: React.SetStateAction<DynamicAudioSettings>) => {
-    setDynamicAudio((prev) => {
-      const next =
-        typeof value === "function"
-          ? (value as (p: DynamicAudioSettings) => DynamicAudioSettings)(prev)
-          : value;
-      if (JSON.stringify(prev) !== JSON.stringify(next) && !preInteractionSnapshotRef.current) {
-        const snapshot: HistorySnapshot = {
-          clips: cloneClips(clips),
-          equalizer: { ...equalizer },
-          dynamicAudio: { ...prev },
-          voiceSettings: { ...voiceSettings },
-        };
-        setUndoStack((prevUndo) => {
-          const nextUndo = [...prevUndo, snapshot];
-          if (nextUndo.length > 50) nextUndo.shift();
-          return nextUndo;
-        });
-        setRedoStack([]);
-      }
-      return next;
-    });
+    const prev = dynamicAudioRef.current;
+    const next =
+      typeof value === "function"
+        ? (value as (p: DynamicAudioSettings) => DynamicAudioSettings)(prev)
+        : value;
+    if (JSON.stringify(prev) !== JSON.stringify(next) && !preInteractionSnapshotRef.current) {
+      pushUndoSnapshot({
+        clips: cloneClips(clipsRef.current),
+        equalizer: { ...equalizerRef.current },
+        dynamicAudio: { ...prev },
+        voiceSettings: { ...voiceSettingsRef.current },
+      });
+    }
+    dynamicAudioRef.current = next;
+    setDynamicAudio(next);
   };
 
   const updateVoiceSettingsWithHistory = (value: React.SetStateAction<VoiceSettings>) => {
-    setVoiceSettings((prev) => {
-      const next =
-        typeof value === "function"
-          ? (value as (p: VoiceSettings) => VoiceSettings)(prev)
-          : value;
-      if (JSON.stringify(prev) !== JSON.stringify(next) && !preInteractionSnapshotRef.current) {
-        const snapshot: HistorySnapshot = {
-          clips: cloneClips(clips),
-          equalizer: { ...equalizer },
-          dynamicAudio: { ...dynamicAudio },
-          voiceSettings: { ...prev },
-        };
-        setUndoStack((prevUndo) => {
-          const nextUndo = [...prevUndo, snapshot];
-          if (nextUndo.length > 50) nextUndo.shift();
-          return nextUndo;
-        });
-        setRedoStack([]);
-      }
-      return next;
-    });
+    const prev = voiceSettingsRef.current;
+    const next =
+      typeof value === "function"
+        ? (value as (p: VoiceSettings) => VoiceSettings)(prev)
+        : value;
+    if (JSON.stringify(prev) !== JSON.stringify(next) && !preInteractionSnapshotRef.current) {
+      pushUndoSnapshot({
+        clips: cloneClips(clipsRef.current),
+        equalizer: { ...equalizerRef.current },
+        dynamicAudio: { ...dynamicAudioRef.current },
+        voiceSettings: { ...prev },
+      });
+    }
+    voiceSettingsRef.current = next;
+    setVoiceSettings(next);
   };
 
   const undo = () => {
@@ -326,10 +1057,201 @@ export default function App() {
     };
   }, [isFinalized]);
 
+  React.useEffect(() => {
+    if (!showShortcutsModal && !showTutorialModal && !showLibraryModal && !showSettingsModal && !showSyncModal && !shareModalTracks) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        // Close topmost overlay first so Sync/Share closes cleanly without closing MUSIC LIBRARY behind it
+        if (shareModalTracks) {
+          setShareModalTracks(null);
+        } else if (showSyncModal) {
+          setShowSyncModal(false);
+        } else if (showSettingsModal) {
+          setShowSettingsModal(false);
+        } else if (showLibraryModal) {
+          setShowLibraryModal(false);
+        } else if (showTutorialModal) {
+          setShowTutorialModal(false);
+        } else if (showShortcutsModal) {
+          setShowShortcutsModal(false);
+        }
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [showShortcutsModal, showTutorialModal, showLibraryModal, showSettingsModal, showSyncModal, shareModalTracks]);
+
+  const handleSaveClipToLibrary = async (clip: AudioClip): Promise<void> => {
+    try {
+      setProgressClamped(2, "Saving");
+      const ctx = engineRef.current.getContext();
+      const slicedBuffer = sliceAudioBufferForClip(ctx, clip.buffer, clip.startInCut, clip.durationInCut);
+      const wavBlob = await encodeAudioBufferToWavBlobAsync(slicedBuffer, (ratio) => {
+        setProgressClamped(4 + ratio * 84, "Saving");
+      });
+      setProgressClamped(92, "Saving");
+      const savedRecord: LibraryTrackRecord = {
+        id: `lib-tl-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        name: clip.name || "Timeline Layer",
+        trackId: clip.trackId || "library",
+        source: "timeline",
+        mimeType: "audio/wav",
+        fileExt: "wav",
+        sizeBytes: wavBlob.size,
+        duration: slicedBuffer.duration,
+        sampleRate: slicedBuffer.sampleRate,
+        channels: slicedBuffer.numberOfChannels,
+        createdAt: Date.now(),
+        waveformPeaks: engineRef.current.computeWaveformPeaks(slicedBuffer, 48),
+        blob: wavBlob,
+      };
+      await saveLibraryTrack(savedRecord);
+      if (currentAccount) {
+        addPendingUploadId(currentAccount.id, savedRecord.id);
+        setProgressClamped(94, "Syncing");
+        try {
+          await uploadTrackToCloud(savedRecord, (ratio) =>
+            setProgressClamped(94 + ratio * 5, "Syncing")
+          );
+          removePendingUploadId(currentAccount.id, savedRecord.id);
+        } catch (err) {
+          console.warn("Cloud upload failed, kept locally:", err);
+          setSyncStatus("error");
+          setLastSyncError("Saved locally; cloud sync pending.");
+        }
+      }
+      await refreshLibraryTracks();
+      finishLibraryProgress();
+    } catch (err) {
+      setLibraryProgress(null);
+      throw err;
+    }
+  };
+
+  const handleSaveAllClipsToLibrary = async (clipsToSave: AudioClip[]): Promise<void> => {
+    if (clipsToSave.length === 0) return;
+    try {
+      const ctx = engineRef.current.getContext();
+      const total = clipsToSave.length;
+      for (let i = 0; i < total; i++) {
+        const clip = clipsToSave[i];
+        const basePct = (i / total) * 100;
+        const spanPct = 100 / total;
+        setProgressClamped(basePct + 2, "Saving");
+        const slicedBuffer = sliceAudioBufferForClip(ctx, clip.buffer, clip.startInCut, clip.durationInCut);
+        const wavBlob = await encodeAudioBufferToWavBlobAsync(slicedBuffer, (ratio) => {
+          setProgressClamped(basePct + ratio * spanPct * 0.85, "Saving");
+        });
+        setProgressClamped(basePct + spanPct * 0.92, "Saving");
+        const savedRecord: LibraryTrackRecord = {
+          id: `lib-tl-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          name: clip.name || "Timeline Layer",
+          trackId: clip.trackId || "library",
+          source: "timeline",
+          mimeType: "audio/wav",
+          fileExt: "wav",
+          sizeBytes: wavBlob.size,
+          duration: slicedBuffer.duration,
+          sampleRate: slicedBuffer.sampleRate,
+          channels: slicedBuffer.numberOfChannels,
+          createdAt: Date.now(),
+          waveformPeaks: engineRef.current.computeWaveformPeaks(slicedBuffer, 48),
+          blob: wavBlob,
+        };
+        await saveLibraryTrack(savedRecord);
+        if (currentAccount) {
+          addPendingUploadId(currentAccount.id, savedRecord.id);
+          try {
+            await uploadTrackToCloud(savedRecord);
+            removePendingUploadId(currentAccount.id, savedRecord.id);
+          } catch (err) {
+            console.warn("Cloud upload failed, kept locally:", err);
+          }
+        }
+      }
+      await refreshLibraryTracks();
+      finishLibraryProgress();
+    } catch (err) {
+      setLibraryProgress(null);
+      throw err;
+    }
+  };
+
+  const handleSaveFilesToLibrary = async (files: File[]): Promise<number> => {
+    if (files.length === 0) return 0;
+    try {
+      const ctx = engineRef.current.getContext();
+      const total = files.length;
+      let savedCount = 0;
+      for (let i = 0; i < total; i++) {
+        const file = files[i];
+        const basePct = (i / total) * 100;
+        const spanPct = 100 / total;
+        setProgressClamped(basePct + 2, "Uploading");
+        const arrayBuf = await readFileArrayBufferWithProgress(file, (ratio) => {
+          setProgressClamped(basePct + ratio * spanPct * 0.65, "Uploading");
+        });
+        setProgressClamped(basePct + spanPct * 0.75, "Uploading");
+        const decoded = await ctx.decodeAudioData(arrayBuf.slice(0));
+        setProgressClamped(basePct + spanPct * 0.88, "Uploading");
+        const ext = inferAudioExtension(file);
+        const displayName = file.name.replace(/\.[^/.]+$/, "").trim().slice(0, 64) || "Device Track";
+        const record: LibraryTrackRecord = {
+          id: `lib-dev-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          name: displayName,
+          trackId: "user",
+          source: "device",
+          mimeType: file.type || (ext === "mp3" ? "audio/mpeg" : `audio/${ext}`),
+          fileExt: ext,
+          sizeBytes: file.size,
+          duration: decoded.duration,
+          sampleRate: decoded.sampleRate,
+          channels: decoded.numberOfChannels,
+          createdAt: Date.now(),
+          waveformPeaks: engineRef.current.computeWaveformPeaks(decoded, 48),
+          blob: file,
+        };
+        setProgressClamped(basePct + spanPct * 0.88, "Uploading");
+        await saveLibraryTrack(record);
+        if (currentAccount) {
+          addPendingUploadId(currentAccount.id, record.id);
+          try {
+            await uploadTrackToCloud(record, (ratio) =>
+              setProgressClamped(basePct + spanPct * (0.88 + ratio * 0.11), "Syncing")
+            );
+            removePendingUploadId(currentAccount.id, record.id);
+          } catch (err) {
+            console.warn("Cloud upload failed, kept locally:", err);
+            setSyncStatus("error");
+            setLastSyncError("Saved locally; cloud sync pending.");
+          }
+        }
+        savedCount++;
+      }
+      await refreshLibraryTracks();
+      finishLibraryProgress();
+      return savedCount;
+    } catch (err) {
+      setLibraryProgress(null);
+      throw err;
+    }
+  };
+
+  const handleAddLibraryClipToTimeline = (clip: AudioClip) => {
+    updateClipsWithHistory((prev) => [...prev, clip]);
+    if (isFinalized) {
+      setIsFinalized(false);
+      if (window.history.state?.view === "player") {
+        window.history.back();
+      }
+    }
+  };
+
   // Trigger OfflineAudioContext to render the timeline to single buffer
   const handleFinalize = async () => {
     if (clips.length === 0) return;
     engineRef.current.stopPlayingTimeline();
+    setFinalizeError(null);
     setIsFinalizingProgress(true);
 
     try {
@@ -343,6 +1265,7 @@ export default function App() {
       setIsFinalized(true);
     } catch (e) {
       console.error("Failed to compile audio timeline", e);
+      setFinalizeError("Could not bake the master mix. Try muting/removing invalid clips or shortening the timeline.");
     } finally {
       setIsFinalizingProgress(false);
     }
@@ -356,6 +1279,28 @@ export default function App() {
       }
     }
   };
+
+  if (authChecking) {
+    return (
+      <div className="min-h-screen bg-slate-950 flex flex-col items-center justify-center gap-3 text-slate-300">
+        <Loader2 size={28} className="animate-spin text-blue-500" />
+        <span className="text-xs font-mono tracking-wider uppercase">
+          Loading MUSIC &amp; SONG EDITOR...
+        </span>
+      </div>
+    );
+  }
+
+  if (!currentAccount) {
+    return (
+      <LoginScreen
+        onAuthenticated={handleAuthenticated}
+        savedSessions={savedSessions}
+        onSelectSavedSession={handleSelectSavedSession}
+        initialError={oauthError}
+      />
+    );
+  }
 
   return (
     <MobileFrame>
@@ -408,8 +1353,51 @@ export default function App() {
           </div>
         </div>
 
-        {/* Real-time status indicator, Shortcuts & PWA install prompt */}
+        {/* Account ID & Email Badge (visible on desktop/tablet) */}
+        <div className="hidden md:flex items-center gap-2 px-2.5 py-1 rounded-xl bg-slate-950 border border-slate-800/90 text-[10px] font-mono select-none shrink-0 max-w-[300px]">
+          <span className="text-blue-400 font-bold shrink-0" id="header-account-id">
+            ID: {currentAccount.id}
+          </span>
+          <span className="text-slate-600 shrink-0">•</span>
+          <span className="text-emerald-300 font-semibold truncate" id="header-account-email">
+            {currentAccount.email}
+          </span>
+        </div>
+
+        {/* Real-time status indicator, Library, Shortcuts, Settings & PWA install prompt */}
         <div className="flex items-center gap-2 shrink-0">
+          <button
+            id="app-library-trigger"
+            type="button"
+            onClick={() => setShowLibraryModal(true)}
+            title="Open Music Library"
+            style={
+              libraryProgress
+                ? {
+                    backgroundImage: `linear-gradient(90deg, rgba(16, 185, 129, 0.85) ${libraryProgress.percent}%, rgba(6, 78, 59, 0.28) ${libraryProgress.percent}%)`,
+                  }
+                : undefined
+            }
+            className={`relative overflow-hidden flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-full border text-[10px] font-mono font-bold transition-all cursor-pointer ${
+              libraryProgress
+                ? "border-emerald-300 text-white shadow-md shadow-emerald-900/50"
+                : "bg-emerald-600/20 hover:bg-emerald-600/35 border-emerald-500/50 text-emerald-300 hover:text-white"
+            }`}
+          >
+            <Library size={12} />
+            <span>Library</span>
+            {libraryProgress ? (
+              <span className="px-1.5 py-0.2 rounded-full bg-slate-950/50 text-white text-[9px] font-black">
+                {libraryProgress.percent}%
+              </span>
+            ) : (
+              libraryTracks.length > 0 && (
+                <span className="px-1.5 py-0.2 rounded-full bg-emerald-500/30 text-emerald-100 text-[9px] font-black">
+                  {libraryTracks.length}
+                </span>
+              )
+            )}
+          </button>
           <button
             type="button"
             onClick={() => setShowShortcutsModal(true)}
@@ -420,7 +1408,17 @@ export default function App() {
             <span>Shortcuts</span>
           </button>
           <PWAInstallButton />
-          <div className="flex items-center gap-1.5 bg-slate-950 px-3 py-1.5 rounded-full border border-slate-800">
+          <button
+            id="app-settings-trigger"
+            type="button"
+            onClick={() => setShowSettingsModal(true)}
+            title="Settings & Account details"
+            aria-label="Settings"
+            className="w-8 h-8 rounded-full bg-slate-950 hover:bg-slate-800 border border-slate-700 hover:border-blue-500/60 flex items-center justify-center text-slate-300 hover:text-white transition-colors cursor-pointer"
+          >
+            <Settings size={14} />
+          </button>
+          <div className="hidden sm:flex items-center gap-1.5 bg-slate-950 px-3 py-1.5 rounded-full border border-slate-800">
             <Activity size={12} className="text-blue-500 animate-pulse" />
             <span className="text-[9px] font-mono tracking-widest font-bold text-slate-300 uppercase">
               {isFinalized ? "Mastering Suite" : "Workstation"}
@@ -428,7 +1426,27 @@ export default function App() {
           </div>
         </div>
       </header>
+      <div className="md:hidden bg-slate-950/95 border-b border-slate-800/80 px-4 py-1 flex items-center justify-between gap-2 text-[10px] font-mono shrink-0">
+        <span className="text-blue-400 font-bold shrink-0">ID: {currentAccount.id}</span>
+        <span className="text-emerald-300 font-semibold truncate">{currentAccount.email}</span>
+      </div>
       <OfflineIndicator />
+      {finalizeError && (
+        <div
+          role="alert"
+          className="fixed top-16 left-1/2 -translate-x-1/2 z-[9998] flex items-center gap-3 rounded-2xl bg-rose-950/95 border border-rose-700/70 px-4 py-2.5 text-xs font-medium text-rose-100 shadow-2xl max-w-[92vw]"
+        >
+          <span>{finalizeError}</span>
+          <button
+            type="button"
+            onClick={() => setFinalizeError(null)}
+            className="text-rose-300 hover:text-white cursor-pointer"
+            aria-label="Dismiss error"
+          >
+            <X size={14} />
+          </button>
+        </div>
+      )}
 
       {/* Main workspace container switch */}
       <main id="main-app-content" className="flex-1 flex flex-col relative overflow-hidden overflow-y-auto bg-slate-950">
@@ -459,6 +1477,32 @@ export default function App() {
             canRedo={redoStack.length > 0}
             takeInteractionSnapshot={takeInteractionSnapshot}
             commitInteractionSnapshot={commitInteractionSnapshot}
+            modalsOpen={
+              showShortcutsModal ||
+              showTutorialModal ||
+              showLibraryModal ||
+              showSettingsModal ||
+              showSwitchAccountModal ||
+              showSyncModal ||
+              Boolean(shareModalTracks)
+            }
+            libraryTracks={libraryTracks}
+            libraryProgress={libraryProgress}
+            timelineUploadProgress={timelineUploadProgress}
+            onTimelineUploadProgress={updateTimelineUploadProgress}
+            libPlayingTrackId={libPlayingTrackId}
+            libQueueMode={libQueueMode}
+            onPlayLibraryTrack={playLibraryTrackInstant}
+            onPlayAllLibraryLoop={() => playLibraryQueue(libraryTracks.map((t) => t.id), "all_loop")}
+            onStopLibraryPlayback={stopLibraryPlayback}
+            onUploadLibraryTracksToTimeline={handleUploadLibraryTracksToTimeline}
+            isAccountSynced={Boolean(syncOverview?.isSynced)}
+            onOpenSyncModal={handleOpenSyncModal}
+            onOpenLibrary={() => setShowLibraryModal(true)}
+            onSaveClipToLibrary={handleSaveClipToLibrary}
+            onDeleteLibraryTracks={handleDeleteLibraryTracks}
+            onSaveFilesToLibrary={handleSaveFilesToLibrary}
+            onAddLibraryClipToTimeline={handleAddLibraryClipToTimeline}
           />
         )}
       </main>
@@ -519,6 +1563,98 @@ export default function App() {
           audioContext={engineRef.current.getContext()}
         />
       )}
+
+      {/* Permanent Music Library Modal (IndexedDB offline storage) */}
+      {showLibraryModal && (
+        <LibraryModal
+          engine={engineRef.current}
+          timelineClips={clips}
+          tracks={libraryTracks}
+          libraryProgress={libraryProgress}
+          playingTrackId={libPlayingTrackId}
+          queueMode={libQueueMode}
+          onPlayTrackInstant={playLibraryTrackInstant}
+          onPlayQueue={playLibraryQueue}
+          onStopPlayback={stopLibraryPlayback}
+          onRefreshTracks={refreshLibraryTracks}
+          onReorderTracks={handleReorderLibraryTracks}
+          onRenameTrack={handleRenameLibraryTrack}
+          onDeleteTracks={handleDeleteLibraryTracks}
+          isAccountSynced={Boolean(syncOverview?.isSynced)}
+          onOpenSyncModal={handleOpenSyncModal}
+          onOpenShareModal={handleOpenShareModal}
+          onSaveClipFromTimeline={handleSaveClipToLibrary}
+          onSaveAllTimelineClips={handleSaveAllClipsToLibrary}
+          onSaveFilesFromDevice={handleSaveFilesToLibrary}
+          onUploadTracksToTimeline={handleUploadLibraryTracksToTimeline}
+          onClose={() => setShowLibraryModal(false)}
+        />
+      )}
+
+      {/* Settings & Account Details Modal */}
+      {showSettingsModal && (
+        <AccountSettingsModal
+          account={currentAccount}
+          syncStatus={syncStatus}
+          syncedTrackCount={libraryTracks.length}
+          lastSyncError={lastSyncError}
+          savedSessions={savedSessions}
+          onSyncNow={() => syncAccountLibrary(currentAccount)}
+          onAccountUpdated={handleAccountUpdated}
+          onSwitchAccountRequest={() => {
+            setShowSettingsModal(false);
+            setShowSwitchAccountModal(true);
+          }}
+          onSelectSavedSession={handleSelectSavedSession}
+          onLogout={handleLogout}
+          onDeleteAccount={handleDeleteAccount}
+          onOpenShortcuts={() => setShowShortcutsModal(true)}
+          onOpenTutorial={() => setShowTutorialModal(true)}
+          onClose={() => setShowSettingsModal(false)}
+        />
+      )}
+
+      {/* Switch Account OTP Login Overlay */}
+      {showSwitchAccountModal && (
+        <LoginScreen
+          isSwitchMode
+          onCancelSwitch={() => setShowSwitchAccountModal(false)}
+          onAuthenticated={handleAuthenticated}
+          savedSessions={savedSessions.filter((s) => s.account.id !== currentAccount.id)}
+          onSelectSavedSession={handleSelectSavedSession}
+        />
+      )}
+
+      {/* Account-to-Account Sync Library Modal */}
+      {showSyncModal && (
+        <SyncLibraryModal
+          syncOverview={syncOverview}
+          onRefreshSync={async () => {
+            await refreshSyncAndShare();
+            if (currentAccount) await syncAccountLibrary(currentAccount);
+          }}
+          onClose={() => setShowSyncModal(false)}
+        />
+      )}
+
+      {/* Share Songs Modal (with per-sender approval toggles) */}
+      {shareModalTracks && (
+        <ShareSongsModal
+          tracksToShare={shareModalTracks}
+          shareOverview={shareOverview}
+          onEnsureTracksUploaded={handleEnsureTracksUploaded}
+          onRefreshShare={refreshSyncAndShare}
+          onClose={() => setShareModalTracks(null)}
+        />
+      )}
+
+      {/* Incoming Sync / Share Accept or Reject Popup */}
+      <IncomingRequestsPopup
+        syncRequests={syncOverview?.incomingPending || []}
+        shareRequests={shareOverview?.incomingPending || []}
+        onRespondSync={handleRespondSyncRequest}
+        onRespondShare={handleRespondShareRequest}
+      />
 
       {/* Global Compiler Loading Indicator HUD Overlay */}
       {isFinalizingProgress && (
